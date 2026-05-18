@@ -26,7 +26,6 @@ import android.speech.tts.UtteranceProgressListener;
 import android.telecom.PhoneAccountHandle;
 import android.telecom.TelecomManager;
 import android.telephony.PhoneStateListener;
-import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
 import android.view.KeyEvent;
@@ -59,17 +58,15 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
     private Handler mainHandler;
     private Runnable restartRunnable;
     private Runnable voiceWatchdogRunnable;
-    private Runnable promptRestoreRunnable;   
+    private Runnable promptRestoreRunnable;
     private TelephonyManager telephonyManager;
-    private PhoneStateListener phoneStateListener;         
-    private TelephonyCallback telephonyCallback;           
+    private PhoneStateListener phoneStateListener;
+    private TelephonyCallback telephonyCallback;
     private boolean mediaDuckingActive;
     private int originalMusicVolume = -1;
     private int originalSystemVolume = -1;
     private int originalNotificationVolume = -1;
     private boolean systemPromptSilenced;
-    private boolean mediaWasPlayingBeforeListen;
-    private long suppressMediaAutoResumeUntilMillis;
     private boolean stopAfterCurrentSpeech;
     private boolean speechOutputActive;
     private boolean foregroundPromoted;
@@ -135,8 +132,7 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
         isRiding = true;
         UserPreferences.setRiding(this, true);
         recognitionErrorCount = 0;
-        
-        
+
         registerPhoneListener();
         initSpeechRecognizer();
         startVoiceWatchdog();
@@ -199,7 +195,7 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
     private void registerPhoneListener() {
         if (telephonyManager == null || !hasPermission(Manifest.permission.READ_PHONE_STATE)) return;
         if (Build.VERSION.SDK_INT >= 31) {
-            
+
             if (telephonyCallback != null) return;
             telephonyCallback = new RidingCallStateCallback();
             try {
@@ -207,9 +203,9 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
                         getMainExecutor(), (TelephonyCallback) telephonyCallback);
             } catch (Exception ignored) { }
         } else {
-            
+
             if (phoneStateListener != null) return;
-            
+
             phoneStateListener = new PhoneStateListener() {
                 @Override
                 public void onCallStateChanged(int state, String phoneNumber) {
@@ -217,23 +213,20 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
                 }
             };
             try {
-                
+
                 telephonyManager.listen(phoneStateListener, PhoneStateListener.LISTEN_CALL_STATE);
             } catch (SecurityException ignored) { }
         }
     }
 
-    
     private void handleCallStateChange(int state, String phoneNumber) {
         currentCallState = state;
         if (!isRiding) return;
         if (state == TelephonyManager.CALL_STATE_RINGING) {
-            
-            
+
             clearPendingContactChoice();
             clearPendingCallRequest();
-            
-            
+
             final String name = (phoneNumber != null && phoneNumber.length() > 0)
                     ? resolveContactName(phoneNumber)
                     : null;
@@ -263,7 +256,7 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
         } else {
             if (phoneStateListener != null) {
                 try {
-                    
+
                     telephonyManager.listen(phoneStateListener, PhoneStateListener.LISTEN_NONE);
                 } catch (Exception ignored) { }
                 phoneStateListener = null;
@@ -296,8 +289,7 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
             speechIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L);
             speechIntent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1000L);
             speechIntent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
-            
-            
+
             speechIntent.putExtra("android.speech.extra.SUPPRESS_BEEP", true);
             speechIntent.putExtra("android.speech.extra.NO_BEEP", true);
             speechIntent.putExtra("android.speech.extra.DICTATION_MODE", true);
@@ -319,10 +311,7 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
             @Override
             public void run() {
                 if (!isRiding || mainHandler == null) return;
-                
-                
-                
-                
+
                 if (!speechOutputActive && !stopAfterCurrentSpeech
                         && !serviceListening && restartRunnable == null) {
                     startListening();
@@ -352,9 +341,9 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
     }
 
     private void startListening() {
-        
+
         if (!isRiding || stopAfterCurrentSpeech || speechOutputActive) return;
-        
+
         restartRunnable = null;
         long nowForListen = System.currentTimeMillis();
         if (nowForListen < suppressListeningUntilMillis) {
@@ -366,7 +355,6 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
         if (speechRecognizer == null || speechIntent == null || serviceListening) return;
         try {
             serviceListening = true;
-            mediaWasPlayingBeforeListen = isMusicPlaying();
             silenceRecognitionSystemPrompt();
             speechRecognizer.startListening(speechIntent);
         } catch (Exception e) {
@@ -400,31 +388,28 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
     public void onRecognizerSpeechStarted() {
         serviceListening = true;
         scheduleRecognitionSystemPromptRestore();
-        restoreMediaPlaybackIfRecognitionPausedIt();
     }
 
     public void onRecognizerSpeechEnded() {
         serviceListening = false;
         restoreRecognitionSystemPrompt();
-        restoreMediaPlaybackIfRecognitionPausedIt();
     }
 
     public void onRecognizerResults(ArrayList<String> matches) {
         serviceListening = false;
         restoreRecognitionSystemPrompt();
-        restoreMediaPlaybackIfRecognitionPausedIt();
         recognitionErrorCount = 0;
         if (matches != null && !matches.isEmpty()) {
             for (String match : matches) {
                 if (match == null) continue;
                 if (looksLikeKnownCommand(match)) {
-                    handleCommand(match);
+                    try {
+                        handleCommand(match);
+                    } catch (Exception ignored) { }
                     restartListening();
                     return;
                 }
             }
-            
-            
         }
         restartListening();
     }
@@ -432,7 +417,6 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
     public void onRecognizerError(int error) {
         serviceListening = false;
         restoreRecognitionSystemPrompt();
-        restoreMediaPlaybackIfRecognitionPausedIt();
         if (!isRiding || stopAfterCurrentSpeech || speechOutputActive) return;
         recognitionErrorCount++;
         if (error == SpeechRecognizer.ERROR_CLIENT || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || recognitionErrorCount >= 5) {
@@ -449,6 +433,7 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
         if (extractCallTarget(command) != null) return true;
         return isRideOffCommand(command)
                 || isCancelCommand(command)
+                || isFindMoreCommand(command)
                 || isEndCallCommand(command)
                 || isMusicPlayCommand(command)
                 || isMusicPauseCommand(command)
@@ -467,6 +452,14 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
                 || command.equals("accept");
     }
 
+    private boolean isFindMoreCommand(String command) {
+        return command.equals("find more")
+                || command.equals("more")
+                || command.equals("show more")
+                || command.equals("next results")
+                || command.equals("more results");
+    }
+
     private void silenceRecognitionSystemPrompt() {
         if (audioManager == null || systemPromptSilenced) return;
         try {
@@ -483,16 +476,14 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
 
     private void scheduleRecognitionSystemPromptRestore() {
         if (mainHandler == null) return;
-        
-        
-        
+
         if (promptRestoreRunnable != null) mainHandler.removeCallbacks(promptRestoreRunnable);
         promptRestoreRunnable = this::restoreRecognitionSystemPrompt;
         mainHandler.postDelayed(promptRestoreRunnable, RECOGNITION_SYSTEM_SILENCE_MS);
     }
 
     private void restoreRecognitionSystemPrompt() {
-        
+
         if (mainHandler != null && promptRestoreRunnable != null) {
             mainHandler.removeCallbacks(promptRestoreRunnable);
             promptRestoreRunnable = null;
@@ -511,71 +502,27 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
         originalNotificationVolume = -1;
     }
 
-    private boolean isMusicPlaying() {
-        try {
-            MediaController controller = MyNotificationListener.getActiveController();
-            if (controller != null && controller.getPlaybackState() != null) {
-                int state = controller.getPlaybackState().getState();
-                return state == android.media.session.PlaybackState.STATE_PLAYING
-                        || state == android.media.session.PlaybackState.STATE_BUFFERING
-                        || state == android.media.session.PlaybackState.STATE_FAST_FORWARDING
-                        || state == android.media.session.PlaybackState.STATE_REWINDING;
-            }
-        } catch (Exception ignored) { }
-        try {
-            return audioManager != null && audioManager.isMusicActive();
-        } catch (Exception ignored) { }
-        return false;
-    }
-
-    private void restoreMediaPlaybackIfRecognitionPausedIt() {
-        if (!mediaWasPlayingBeforeListen) return;
-        if (mainHandler == null) return;
-        mainHandler.postDelayed(() -> {
-            if (!isRiding || UserPreferences.isMuted(RidingForegroundService.this)) return;
-            if (System.currentTimeMillis() < suppressMediaAutoResumeUntilMillis) return;
-            if (!mediaWasPlayingBeforeListen || isMusicPlaying()) return;
-            try {
-                MediaController controller = MyNotificationListener.getActiveController();
-                if (controller != null && controller.getTransportControls() != null) {
-                    controller.getTransportControls().play();
-                    return;
-                }
-            } catch (Exception ignored) { }
-            dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY);
-        }, 700L);
-    }
-
-    private void suppressMediaAutoResume(long durationMs) {
-        suppressMediaAutoResumeUntilMillis = Math.max(
-                suppressMediaAutoResumeUntilMillis,
-                System.currentTimeMillis() + Math.max(0L, durationMs));
-    }
-
     public void handleCommand(String rawCommand) {
         if (rawCommand == null) return;
         String command = normalizeCommand(rawCommand);
         if (command.length() == 0 || isSelfEchoCommand(command)) return;
         if (isDebouncedCommand(command)) return;
 
-        
-        
-        
-        
-        
-
         if (currentCallState == TelephonyManager.CALL_STATE_OFFHOOK) {
             if (isEndCallCommand(command)) {
                 rememberHandledCommand(command);
                 endCall();
             }
-            
-            
+
             return;
         }
 
         if (handlePendingSimSelection(command)) { rememberHandledCommand(command); return; }
         if (handlePendingContactCommand(command)) { rememberHandledCommand(command); return; }
+
+        if (isFindMoreCommand(command) && pendingContactMatches == null) {
+            return;
+        }
 
         if (isMuteOnCommand(command)) {
             rememberHandledCommand(command);
@@ -616,8 +563,7 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
         }
 
         if (currentCallState == TelephonyManager.CALL_STATE_RINGING) {
-            
-            
+
             if (command.equals("answer") || command.equals("accept")) {
                 rememberHandledCommand(command);
                 answerCall();
@@ -625,11 +571,10 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
                 rememberHandledCommand(command);
                 endCall();
             }
-            
+
             return;
         }
 
-        
         rememberHandledCommand(command);
 
         String callTarget = extractCallTarget(command);
@@ -638,7 +583,6 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
         } else if (isMusicPlayCommand(command)) {
             controlMusic(KeyEvent.KEYCODE_MEDIA_PLAY, "", false);
         } else if (isMusicPauseCommand(command)) {
-            suppressMediaAutoResume(6000L);
             controlMusic(KeyEvent.KEYCODE_MEDIA_PAUSE, "", false);
         } else if (isMusicNextCommand(command)) {
             controlMusic(KeyEvent.KEYCODE_MEDIA_NEXT, "", false);
@@ -658,9 +602,6 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
         command = command.trim();
         if (command.length() == 0) return null;
 
-        
-        
-        
         String[] prefixes = new String[]{
                 "call "
         };
@@ -691,16 +632,7 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
     }
 
     private boolean isSelfEchoCommand(String command) {
-        
-        
-        
-        
-        
-        
-        
-        
-        return command.equals("ride mode active")
-                || command.equals("voice ready")
+        return command.equals("voice ready")
                 || command.equals("playing music")
                 || command.equals("music paused");
     }
@@ -764,49 +696,43 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
         command = command.replace("notifications on", "notification on");
         command = command.replace("notify off", "notif off");
         command = command.replace("notify on", "notif on");
-        
-        
-        
+
         command = command.replace("called ", "call ");
         command = command.replace("calling ", "call ");
-        command = command.replace("phone ", "call ");
-        command = command.replace("dial ", "call ");
-        command = command.replace("ring ", "call ");
+        if (command.startsWith("phone "))  command = "call " + command.substring(6);
+        if (command.startsWith("dial "))   command = "call " + command.substring(5);
+        if (command.startsWith("ring "))   command = "call " + command.substring(5);
         command = command.replace("call my ", "call ");
         command = command.replace("call the ", "call ");
         command = command.replace("call to ", "call ");
         command = command.replace("call up ", "call ");
-        
-        
-        
-        
-        
-        
-        
-        
-        command = command.replace("mamanam", "mom");  
-        command = command.replace("maman",   "mom");  
-        command = command.replace("mamam",   "mom");  
-        command = command.replace("mommy",   "mom");  
-        command = command.replace("mummy",   "mom");  
-        command = command.replace("mumma",   "mom");  
-        command = command.replace("momma",   "mom");  
-        command = command.replace("mammy",   "mom");  
-        command = command.replace("mama",    "mom");  
-        command = command.replace("mami",    "mom");  
-        command = command.replace("mother",  "mom");  
-        command = command.replace("mum",     "mom");  
-        command = command.replace("daddy",   "dad");
-        command = command.replace("father",  "dad");
-        command = command.replace("papa",    "dad");
+
+        if (command.startsWith("call ")) {
+            String prefix = "call ";
+            String target = command.substring(prefix.length());
+            target = target.replace("mamanam", "mom");
+            target = target.replace("maman",   "mom");
+            target = target.replace("mamam",   "mom");
+            target = target.replace("mommy",   "mom");
+            target = target.replace("mummy",   "mom");
+            target = target.replace("mumma",   "mom");
+            target = target.replace("momma",   "mom");
+            target = target.replace("mammy",   "mom");
+            target = target.replace("mama",    "mom");
+            target = target.replace("mami",    "mom");
+            target = target.replace("mother",  "mom");
+            target = target.replace("mum",     "mom");
+            target = target.replace("daddy",   "dad");
+            target = target.replace("father",  "dad");
+            target = target.replace("papa",    "dad");
+            command = prefix + target;
+        }
         command = command.replaceAll("\\b(please|hey|ok|okay|now)\\b", " ").replaceAll("\\s+", " ").trim();
         return command;
     }
 
     private boolean isRideOffCommand(String command) {
-        
-        
-        
+
         return command.equals("ride off")
                 || command.contains(" ride off")
                 || command.contains("ride off ")
@@ -836,9 +762,7 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
     }
 
     private boolean isMusicPlayCommand(String command) {
-        
-        
-        
+
         return command.equals("play")
                 || command.equals("play music")
                 || command.equals("play song")
@@ -854,15 +778,14 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
     }
 
     private boolean isMusicNextCommand(String command) {
-        
+
         return command.equals("next")
                 || command.equals("next song")
                 || command.equals("next track");
     }
 
     private boolean isMusicPreviousCommand(String command) {
-        
-        
+
         return command.equals("previous")
                 || command.equals("previous song")
                 || command.equals("previous track")
@@ -923,7 +846,7 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
             return true;
         }
 
-        if (command.equals("find more") || command.equals("more") || command.equals("show more") || command.equals("next results")) {
+        if (isFindMoreCommand(command)) {
             int nextStart = (pendingContactPage + 1) * CONTACT_PAGE_SIZE;
             if (nextStart >= pendingContactMatches.size()) {
                 speakSystem("No more matches. Say first one, second one, or cancel.");
@@ -974,7 +897,7 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
 
         PendingCallRequest request = pendingCallRequest;
         clearPendingCallRequest();
-        
+
         placeCall(request.number, request.displayName, request.phoneAccounts.get(simIndex), simIndex, true);
         return true;
     }
@@ -988,6 +911,7 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
     private Integer parseSimSelection(String command) {
         if (command.equals("sim 1") || command.equals("sim one") || command.equals("simcard one") || command.equals("first sim") || command.equals("first simcard") || command.equals("first")) return 0;
         if (command.equals("sim 2") || command.equals("sim two") || command.equals("simcard two") || command.equals("second sim") || command.equals("second simcard") || command.equals("second")) return 1;
+        if (command.equals("sim 3") || command.equals("sim three") || command.equals("simcard three") || command.equals("third sim") || command.equals("third simcard") || command.equals("third")) return 2;
         return null;
     }
 
@@ -1033,7 +957,7 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
         }
         if (top.customPriority && top.normalizedName.equals(normalizedQuery)) return true;
         if (top.normalizedName.equals(normalizedQuery) && exactCount == 1) return true;
-        if (matches.size() == 1 && top.score >= 600) return true;
+        if (matches.size() == 1 && top.score >= 500) return true;
         if (matches.size() > 1) {
             ContactMatch second = matches.get(1);
             return top.score >= 960 && top.score - second.score >= 160;
@@ -1073,7 +997,15 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
         if (multiSim) {
             pendingCallRequest = new PendingCallRequest(displayName, number, phoneAccounts);
             String target = displayName == null || displayName.trim().length() == 0 ? "this number" : displayName;
-            speakSystem("I am ready to call " + target + ". Say sim one or sim two.");
+            int count = Math.min(phoneAccounts.size(), 3);
+            String[] names = {"sim one", "sim two", "sim three"};
+            StringBuilder prompt = new StringBuilder("I am ready to call ").append(target).append(". Say ");
+            for (int i = 0; i < count; i++) {
+                if (i > 0) prompt.append(i == count - 1 ? " or " : ", ");
+                prompt.append(names[i]);
+            }
+            prompt.append(".");
+            speakSystem(prompt.toString());
             return;
         }
         placeCall(number, displayName, phoneAccounts.isEmpty() ? null : phoneAccounts.get(0), 0, false);
@@ -1150,22 +1082,73 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
         String normalizedName = normalizeForMatch(displayName);
         String normalizedRawName = normalizeRawNameForFamilyAliases(displayName);
         if (normalizedName.length() == 0 && normalizedRawName.length() == 0) return 0;
+        if (normalizedQuery.length() == 0) return 0;
 
         if (isMomQuery(normalizedQuery) && looksLikeMomName(normalizedName, normalizedRawName)) return 1120;
         if (isDadQuery(normalizedQuery) && looksLikeDadName(normalizedName, normalizedRawName)) return 1110;
 
         if (normalizedName.equals(normalizedQuery)) return 1000;
+
         String[] tokens = normalizedName.split(" ");
         for (String token : tokens) {
             if (token.equals(normalizedQuery)) return 940;
         }
+
         if (normalizedName.startsWith(normalizedQuery + " ")) return 900;
+
         for (String token : tokens) {
             if (token.startsWith(normalizedQuery)) return 840;
         }
-        if (normalizedName.contains(" " + normalizedQuery + " ") || normalizedName.endsWith(" " + normalizedQuery)) return 760;
+
+        if (normalizedName.contains(" " + normalizedQuery + " ")
+                || normalizedName.endsWith(" " + normalizedQuery)) return 760;
+
         if (normalizedName.contains(normalizedQuery)) return 640;
+
+        String nameNoSpaces = normalizedName.replace(" ", "");
+        String queryNoSpaces = normalizedQuery.replace(" ", "");
+        if (nameNoSpaces.length() > 0 && queryNoSpaces.length() > 0) {
+            if (nameNoSpaces.equals(queryNoSpaces)) return 980;
+            if (nameNoSpaces.startsWith(queryNoSpaces)) return 860;
+            if (nameNoSpaces.contains(queryNoSpaces)) return 700;
+            if (queryNoSpaces.length() >= 4 && nameNoSpaces.length() >= 4) {
+                int distFull = editDistance(nameNoSpaces, queryNoSpaces);
+                if (distFull == 1) return 720;
+                if (distFull == 2 && queryNoSpaces.length() >= 6) return 560;
+            }
+        }
+
+        if (normalizedQuery.length() >= 3) {
+            for (String token : tokens) {
+                if (token.length() >= 3) {
+                    int dist = editDistance(token, normalizedQuery);
+                    if (dist == 1) return 720;
+                    if (dist == 2 && normalizedQuery.length() >= 5) return 520;
+                }
+            }
+        }
+
         return 0;
+    }
+
+    private int editDistance(String a, String b) {
+        int la = a.length(), lb = b.length();
+        if (Math.abs(la - lb) > 4) return Math.abs(la - lb);
+        int[] prev = new int[lb + 1];
+        for (int j = 0; j <= lb; j++) prev[j] = j;
+        for (int i = 1; i <= la; i++) {
+            int[] curr = new int[lb + 1];
+            curr[0] = i;
+            for (int j = 1; j <= lb; j++) {
+                if (a.charAt(i - 1) == b.charAt(j - 1)) {
+                    curr[j] = prev[j - 1];
+                } else {
+                    curr[j] = 1 + Math.min(prev[j - 1], Math.min(prev[j], curr[j - 1]));
+                }
+            }
+            prev = curr;
+        }
+        return prev[lb];
     }
 
     private boolean isMomQuery(String normalizedQuery) {
@@ -1237,20 +1220,43 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
             return;
         }
         try {
-            Intent intent = new Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(number)));
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            if (phoneAccountHandle != null && Build.VERSION.SDK_INT >= 23) {
-                intent.putExtra(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, phoneAccountHandle);
-                intent.putExtra("android.telecom.extra.PHONE_ACCOUNT_HANDLE", phoneAccountHandle);
+            String cleanNumber = number.replaceAll("[^+0-9*#]", "");
+            if (cleanNumber.length() == 0) cleanNumber = number.trim();
+            Uri uri = Uri.fromParts("tel", cleanNumber, null);
+
+            if (!hasPermission(Manifest.permission.CALL_PHONE)) {
+                speakSystem("Call permission missing");
+                return;
             }
-            startActivity(intent);
-            String label = displayName == null || displayName.trim().length() == 0 ? "number" : displayName;
-            
-            if (multiSim) {
-                speakSystem("Calling " + label + " on sim " + (simIndex + 1));
-            } else {
-                speakSystem("Calling " + label);
+
+            boolean placed = false;
+
+            if (phoneAccountHandle != null) {
+                try {
+                    TelecomManager tm = (TelecomManager) getSystemService(TELECOM_SERVICE);
+                    if (tm != null) {
+                        Bundle extras = new Bundle();
+                        extras.putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, phoneAccountHandle);
+                        tm.placeCall(uri, extras);
+                        placed = true;
+                    }
+                } catch (Exception e) {
+                    placed = false;
+                }
             }
+
+            if (!placed) {
+                Intent intent = new Intent(Intent.ACTION_CALL, uri);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                if (phoneAccountHandle != null) {
+                    intent.putExtra(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, phoneAccountHandle);
+                }
+                startActivity(intent);
+            }
+
+            String label = (displayName == null || displayName.trim().length() == 0) ? "number" : displayName;
+            speakSystem(multiSim ? "Calling " + label + " on sim " + (simIndex + 1) : "Calling " + label);
+
         } catch (Exception e) {
             speakSystem("Call failed");
         }
@@ -1258,11 +1264,22 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
 
     private List<PhoneAccountHandle> getCallCapablePhoneAccounts() {
         List<PhoneAccountHandle> result = new ArrayList<>();
+        if (!hasPermission(Manifest.permission.READ_PHONE_STATE)) return result;
         try {
             TelecomManager telecomManager = (TelecomManager) getSystemService(TELECOM_SERVICE);
-            if (telecomManager != null) {
-                List<PhoneAccountHandle> accounts = telecomManager.getCallCapablePhoneAccounts();
-                if (accounts != null) result.addAll(accounts);
+            if (telecomManager == null) return result;
+            List<PhoneAccountHandle> accounts = telecomManager.getCallCapablePhoneAccounts();
+            if (accounts == null) return result;
+            for (PhoneAccountHandle handle : accounts) {
+                if (handle == null) continue;
+                try {
+                    android.telecom.PhoneAccount phoneAccount = telecomManager.getPhoneAccount(handle);
+                    if (phoneAccount != null && phoneAccount.hasCapabilities(android.telecom.PhoneAccount.CAPABILITY_SIM_SUBSCRIPTION)) {
+                        result.add(handle);
+                    }
+                } catch (Exception ignored) {
+                    result.add(handle);
+                }
             }
         } catch (Exception ignored) { }
         return result;
@@ -1308,9 +1325,6 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
             }
         } catch (Exception ignored) { }
 
-        
-        
-        
         if (!telecomSucceeded) {
             try {
                 dispatchMediaKey(KeyEvent.KEYCODE_HEADSETHOOK);
@@ -1338,9 +1352,6 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
             }
         } catch (Exception ignored) { }
 
-        
-        
-        
         if (!telecomSucceeded) {
             try {
                 dispatchMediaKey(KeyEvent.KEYCODE_HEADSETHOOK);
@@ -1365,9 +1376,6 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
             handledByController = false;
         }
 
-        
-        
-        
         if (!handledByController || keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE) {
             dispatchMediaKey(keyCode);
         }
@@ -1375,7 +1383,6 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
     }
 
     private void pauseMusicSilently() {
-        suppressMediaAutoResume(6000L);
         controlMusic(KeyEvent.KEYCODE_MEDIA_PAUSE, "", false);
     }
 
@@ -1392,7 +1399,6 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
             audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC,
                     increase ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER,
                     AudioManager.FLAG_REMOVE_SOUND_AND_VIBRATE);
-            
         } catch (Exception ignored) { }
     }
 
@@ -1401,7 +1407,6 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
         try {
             int max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, max, AudioManager.FLAG_REMOVE_SOUND_AND_VIBRATE);
-            
         } catch (Exception ignored) { }
     }
 
@@ -1410,11 +1415,6 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
         clearPendingContactChoice();
         clearPendingCallRequest();
         pauseMusicSilently();
-        
-        
-        
-        
-        
         stopAfterCurrentSpeech = false;
         speechOutputActive = false;
         try {
@@ -1426,11 +1426,6 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
 
     private void disableMuteMode() {
         UserPreferences.setMuted(this, false);
-        
-        
-        
-        
-        suppressMediaAutoResumeUntilMillis = 0L;
         speakSystem("Mute off");
     }
 
@@ -1473,13 +1468,11 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
             if (result == TextToSpeech.ERROR) {
                 onSpeechFinished();
             } else if (mainHandler != null) {
-                
-                
-                
+
                 final long watchdogCounter = utteranceCounter;
                 long watchdogMs = Math.max(1800L, Math.min(7000L, text.length() * 75L + 1200L));
                 mainHandler.postDelayed(() -> {
-                    
+
                     if (speechOutputActive && utteranceCounter == watchdogCounter) {
                         onSpeechFinished();
                     }
@@ -1494,11 +1487,7 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
         if (audioManager == null || mediaDuckingActive) return;
         try {
             originalMusicVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
-            
-            
-            
-            
-            
+
             int ducked = Math.max(1, Math.round(originalMusicVolume * 0.40f));
             if (originalMusicVolume > ducked) {
                 audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, ducked, AudioManager.FLAG_REMOVE_SOUND_AND_VIBRATE);
@@ -1530,7 +1519,7 @@ public class RidingForegroundService extends Service implements TextToSpeech.OnI
             stopSelf();
             return;
         }
-        scheduleListeningRestart(1200L);
+        scheduleListeningRestart(600L);
     }
 
     private void createNotificationChannel() {

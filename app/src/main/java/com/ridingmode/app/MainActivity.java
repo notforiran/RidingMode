@@ -50,6 +50,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (!RidingForegroundService.isRiding) {
+            UserPreferences.setRiding(this, false);
+        }
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         applyApprovedFullScreenDesign();
         setContentView(R.layout.activity_main);
