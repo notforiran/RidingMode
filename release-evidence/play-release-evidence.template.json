@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "completedAtUtc": "YYYY-MM-DDTHH:MM:SSZ",
+  "app": {
+    "packageName": "com.ridingmode.app",
+    "versionCode": 34,
+    "versionName": "1.0.34",
+    "gitCommit": "0000000000000000000000000000000000000000",
+    "signedAabSha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "prelaunchReport": {
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "status": "passed",
+    "blockingIssues": 0,
+    "crashCount": 0,
+    "anrCount": 0
+  },
+  "internalTesting": {
+    "status": "available",
+    "versionCode": 34
+  },
+  "dataSafety": {
+    "status": "completed"
+  },
+  "microphoneForegroundService": {
+    "status": "accepted",
+    "demonstrationVideoUrl": "https://replace-with-public-evidence-url.example"
+  },
+  "privacyPolicy": {
+    "status": "verified",
+    "url": "https://replace-with-production-privacy-policy.example",
+    "legalName": "Replace with publisher legal name",
+    "supportEmail": "replace@example.invalid"
+  },
+  "appSigning": {
+    "status": "configured",
+    "uploadCertificateSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "appSigningCertificateSha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  }
+}

@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Ride mode</string>
+    <string name="engine_toggle_description">Toggle Ride mode voice control</string>
+    <string name="engine_power_symbol" translatable="false">⏻</string>
+    <string name="engine_off">Engine off</string>
+    <string name="engine_on">Engine on</string>
+    <string name="engine_starting">Starting…</string>
+    <string name="engine_stopping">Stopping…</string>
+    <string name="contacts">Contacts</string>
+    <string name="commands">Commands</string>
+    <string name="commands_preview">Ride off\nPlay music\nPlay song\nPause music\nNext song\nNext track\nPrevious song\nPrevious music\nPrevious track\nVolume up\nVolume down\nVolume max\nCall [name]\nFirst one\nSecond one\nFind more\nCancel\nSim 1\nSim 2\nFirst\nSecond\nAnswer call\nDecline call\nNotif off\nNotif on\nMute on\nMute off</string>
+    <string name="close">Close</string>
+    <string name="contact_name_hint">Contact name</string>
+    <string name="phone_number_hint">Phone number</string>
+    <string name="save">Save</string>
+    <string name="import_contact">Import selected contact</string>
+    <string name="import_contact_description">Choose one phone number from Android contacts and save it as an encrypted priority contact</string>
+    <string name="contact_picker_unavailable">No compatible contact picker is available on this device</string>
+    <string name="contact_import_failed">Could not import the selected contact</string>
+    <string name="contact_import_invalid">The selected contact does not contain a valid name and phone number</string>
+    <string name="contact_imported">Selected contact imported securely</string>
+    <string name="engine_start_description">Start Ride mode voice control</string>
+    <string name="engine_stop_description">Stop Ride mode voice control</string>
+    <string name="engine_starting_description">Starting Ride mode voice control</string>
+    <string name="engine_stopping_description">Stopping Ride mode voice control</string>
+    <string name="notification_listener_label">Ride mode notification access</string>
+    <string name="notification_channel_name">Ride mode</string>
+    <string name="notification_channel_description">Keeps voice riding mode active</string>
+    <string name="foreground_notification_title">Ride mode</string>
+    <string name="foreground_notification_text">Voice control is active</string>
+    <string name="foreground_notification_stop">Stop</string>
+    <string name="microphone_disclosure_title">Microphone access</string>
+    <string name="microphone_disclosure_message">Ride mode listens for voice commands only while you explicitly turn the engine on. Voice audio is handled by the speech-recognition service selected on your device, which may process it on-device or online under that provider’s terms. Android maintains an ongoing foreground-service indicator while listening is active. To bound battery use, each engine session ends automatically after two hours and can be restarted by the user.</string>
+    <string name="microphone_permission_required">Microphone permission is required for Ride mode</string>
+    <string name="microphone_permission_blocked_title">Microphone permission blocked</string>
+    <string name="microphone_permission_blocked_message">Ride mode cannot listen until microphone access is enabled in the app settings.</string>
+    <string name="app_settings_unavailable">Could not open the app settings</string>
+    <string name="notification_permission_title">Ride mode notification</string>
+    <string name="notification_permission_message">Allow notifications so Android can show the ongoing Ride mode indicator while voice control is active. If you skip this permission, Android may hide the notification from the notification drawer, but Ride mode can still run as a foreground service.</string>
+    <string name="notification_permission_denied">Notification permission was not granted. Android may hide the ongoing notification from the notification drawer.</string>
+    <string name="call_permissions_title">Enable hands-free calling</string>
+    <string name="call_permissions_message">These call permissions are requested only for the hands-free calling feature. They let Ride mode place a call, detect call state and available SIM accounts, and answer or decline an incoming call by voice. Voice listening pauses after a call connects because Android reserves microphone input for the call. Contact import uses Android’s contact picker and does not give Ride mode access to your full address book.</string>
+    <string name="call_permissions_denied">Some call permissions were not granted. Hands-free call features remain limited.</string>
+    <string name="enable_call_controls">Enable call controls</string>
+    <string name="call_controls_enabled">Call controls enabled</string>
+    <string name="enable_call_controls_description">Enable optional hands-free call permissions</string>
+    <string name="call_controls_enabled_description">Hands-free call permissions are enabled</string>
+    <string name="call_controls_enabled_confirmation">Hands-free call controls are enabled</string>
+    <string name="call_controls_already_enabled">Call controls are already enabled</string>
+    <string name="call_features_unavailable">This device does not provide telephony call features</string>
+    <string name="call_features_unavailable_short">Call controls unavailable</string>
+    <string name="notification_access_title">Notification and music access</string>
+    <string name="notification_access_message">Notification access lets Ride mode control active media sessions and optionally read eligible notifications aloud while the engine is on. Ride mode processes notification content transiently and does not store it. Speech output is handled by the text-to-speech provider selected on your device under that provider’s terms. Private and security-code notifications are filtered.</string>
+    <string name="continue_action">Continue</string>
+    <string name="skip_action">Skip</string>
+    <string name="not_now">Not now</string>
+    <string name="open_settings">Open settings</string>
+    <string name="contact_fields_required">Enter both a contact name and a phone number</string>
+    <string name="contact_name_invalid">Enter a contact name between 1 and 80 characters</string>
+    <string name="phone_number_invalid">Enter a valid phone number</string>
+    <string name="contact_limit_reached">The maximum of 50 priority contacts has been reached</string>
+    <string name="contact_secure_save_failed">Could not securely save this contact</string>
+    <string name="contact_secure_remove_failed">Could not securely remove this contact</string>
+    <string name="remove_contact">Remove</string>
+    <string name="remove_contact_description">Remove contact %1$s</string>
+    <string name="contact_store_unavailable">Encrypted contact storage is unavailable. Existing data has been preserved.</string>
+    <string name="reset_local_contacts">Reset local contacts</string>
+    <string name="reset_local_contacts_title">Reset encrypted contacts?</string>
+    <string name="reset_local_contacts_message">This permanently removes the unreadable priority-contact data stored by Ride mode on this device. This cannot be undone.</string>
+    <string name="reset_action">Reset</string>
+    <string name="cancel_action">Cancel</string>
+    <string name="local_contacts_reset">Local priority contacts were reset</string>
+    <string name="local_contacts_reset_failed">Could not reset local priority contacts</string>
+    <string name="contact_saved">Priority contact saved</string>
+    <string name="notification_access_off_fallback">Notification access is off. Music control will use fallback media keys.</string>
+    <string name="notification_access_settings_missing">Notification access settings were not found. Ride mode will start with fallback music control.</string>
+    <string name="notification_access_settings_unavailable">Could not open notification access settings. Ride mode will start with fallback music control.</string>
+    <string name="ride_mode_start_failed">Could not start Ride mode service</string>
+    <string name="no_priority_contacts">No priority contacts yet.</string>
+    <string name="privacy_policy_action">Privacy policy</string>
+    <string name="privacy_policy_title">Ride mode Privacy Policy</string>
+    <string name="privacy_policy_in_app">Effective 12 July 2026.
+
+Publisher: %1$s
+Privacy contact: %2$s
+Public policy: %3$s
+
+Ride mode uses the microphone only while you explicitly enable the voice engine. Speech requests are handled by the speech-recognition provider selected on your device and may be processed on-device or by that provider. Ride mode has no proprietary speech server.
+
+If you grant Notification Access, eligible notification text is processed transiently for speech and is not stored. Secret notifications, locked private content without an explicitly public version, authentication codes, ongoing services, calls, progress, and media notifications are not read.
+
+Hands-free call permissions are optional and are requested only when you choose Enable call controls. Ride mode does not request broad access to your address book. You can import a specific phone number through Android’s contact picker, or enter a priority contact manually. Imported and manually entered priority contacts are encrypted locally with Android Keystore and AES-GCM. Backup and device transfer are disabled.
+
+This build contains no advertising, analytics, account system, proprietary backend, or Internet permission. Notification content is not retained. Priority contacts and preferences remain until removed, reset, app storage is cleared, or the app is uninstalled.
+
+Device speech-recognition and text-to-speech providers are separate services governed by their own privacy practices. Ride mode does not sell user data.</string>
+</resources>

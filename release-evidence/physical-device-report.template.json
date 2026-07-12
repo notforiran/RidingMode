@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "completedAtUtc": "YYYY-MM-DDTHH:MM:SSZ",
+  "app": {
+    "versionCode": 34,
+    "versionName": "1.0.34",
+    "gitCommit": "0000000000000000000000000000000000000000",
+    "testedArtifactSha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "tester": {
+    "name": "Release tester",
+    "organization": "RidingMode QA"
+  },
+  "devices": []
+}

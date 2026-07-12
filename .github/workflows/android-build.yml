@@ -1,0 +1,197 @@
+name: Verify RidingMode Android build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-android:
+    name: Static checks, lint, debug APK, unsigned release AAB
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@0f481fcb613427c0f801b606911222b5b6f3083a
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@40fd30fb8d7440372e1316f5d1809ec01dcd3699
+
+      - name: Install required Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;35.0.0"
+
+      - name: Set up pinned Gradle
+        uses: gradle/actions/setup-gradle@3f131e8634966bd73d06cc69884922b02e6faf92
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+
+      - name: Verify committed Gradle Wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046  gradle/wrapper/gradle-wrapper.jar" | sha256sum --check --strict
+          grep -F "distributionUrl=https\://services.gradle.org/distributions/gradle-8.13-bin.zip" gradle/wrapper/gradle-wrapper.properties
+          grep -F "distributionSha256Sum=20f1b1176237254a6fc204d8434196fa11a4cfb387567519c61556e8710aed78" gradle/wrapper/gradle-wrapper.properties
+          chmod 0755 gradlew
+          ./gradlew --version
+
+      - name: Run source policy checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_source.py
+          mkdir -p build/policy-tests
+          javac -encoding UTF-8 -d build/policy-tests \
+            app/src/main/java/com/ridingmode/app/RuntimePolicy.java \
+            tools/RuntimePolicyTest.java
+          java -cp build/policy-tests com.ridingmode.app.RuntimePolicyTest
+          python3 tools/RuntimeFlowSourceTest.py
+          python3 tools/ReleaseEvidenceValidatorTest.py
+          python3 tools/PlayReleaseEvidenceValidatorTest.py
+
+      - name: Build and validate outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon --no-configuration-cache --stacktrace --warning-mode all \
+            :app:lintRelease \
+            :app:assembleDebug \
+            :app:bundleRelease
+          test -f app/build/outputs/apk/debug/app-debug.apk
+          test -f app/build/outputs/bundle/release/app-release.aab
+          test -f app/build/outputs/mapping/release/mapping.txt
+          test -f app/build/outputs/mapping/release/configuration.txt
+          test -f app/build/outputs/mapping/release/usage.txt
+          sha256sum app/build/outputs/apk/debug/app-debug.apk > app/build/outputs/apk/debug/app-debug.apk.sha256
+          sha256sum app/build/outputs/bundle/release/app-release.aab > app/build/outputs/bundle/release/app-release.aab.sha256
+          sha256sum app/build/outputs/mapping/release/mapping.txt > app/build/outputs/mapping/release/mapping.txt.sha256
+
+      - name: Validate release bundle structure
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLETOOL='bundletool-all-1.18.3.jar'
+          curl --fail --location --retry 4 --proto '=https' --proto-redir '=https' --tlsv1.2 --max-filesize 52428800 \
+            --output "$RUNNER_TEMP/$BUNDLETOOL" \
+            "https://github.com/google/bundletool/releases/download/1.18.3/$BUNDLETOOL"
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/$BUNDLETOOL" | sha256sum --check --strict
+          java -jar "$RUNNER_TEMP/$BUNDLETOOL" validate \
+            --bundle=app/build/outputs/bundle/release/app-release.aab
+
+      - name: Upload verification artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: RidingMode-V34-verification-build
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/debug/app-debug.apk.sha256
+            app/build/outputs/bundle/release/app-release.aab
+            app/build/outputs/bundle/release/app-release.aab.sha256
+            app/build/outputs/mapping/release/mapping.txt
+            app/build/outputs/mapping/release/mapping.txt.sha256
+            app/build/outputs/mapping/release/configuration.txt
+            app/build/outputs/mapping/release/usage.txt
+            app/build/outputs/mapping/release/seeds.txt
+            app/build/reports/lint-results-release.html
+            app/build/reports/lint-results-release.xml
+            app/build/reports/lint-results-release.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  emulator-smoke:
+    name: Instrumentation smoke API ${{ matrix.api-level }}
+    needs: verify-android
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [26, 36]
+
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@0f481fcb613427c0f801b606911222b5b6f3083a
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@40fd30fb8d7440372e1316f5d1809ec01dcd3699
+
+      - name: Install SDK and emulator image
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install \
+            "platform-tools" \
+            "emulator" \
+            "platforms;android-36" \
+            "build-tools;35.0.0" \
+            "system-images;android-${{ matrix.api-level }};google_apis;x86_64"
+          echo "no" | avdmanager create avd --force \
+            --name "ridingmode-api-${{ matrix.api-level }}" \
+            --package "system-images;android-${{ matrix.api-level }};google_apis;x86_64" \
+            --device "pixel"
+
+      - name: Set up pinned Gradle
+        uses: gradle/actions/setup-gradle@3f131e8634966bd73d06cc69884922b02e6faf92
+        with:
+          cache-read-only: true
+
+      - name: Boot emulator and run instrumentation tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo chmod 666 /dev/kvm || true
+          nohup emulator \
+            -avd "ridingmode-api-${{ matrix.api-level }}" \
+            -no-window -no-audio -no-boot-anim \
+            -gpu swiftshader_indirect \
+            -camera-back none -camera-front none \
+            > "$RUNNER_TEMP/emulator-${{ matrix.api-level }}.log" 2>&1 &
+          adb wait-for-device
+          timeout 360 bash -c 'until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = "1" ]; do sleep 5; done'
+          adb shell input keyevent 82 || true
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          chmod 0755 gradlew
+          ./gradlew --no-daemon --no-configuration-cache --stacktrace \
+            :app:connectedDebugAndroidTest
+
+      - name: Upload instrumentation evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: RidingMode-V34-instrumentation-api-${{ matrix.api-level }}
+          path: |
+            app/build/reports/androidTests/connected/
+            app/build/outputs/androidTest-results/connected/
+            ${{ runner.temp }}/emulator-${{ matrix.api-level }}.log
+          if-no-files-found: warn
+          retention-days: 30

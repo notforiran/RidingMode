@@ -1,0 +1,346 @@
+name: Build signed RidingMode production candidate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ridingmode-production-candidate
+  cancel-in-progress: false
+
+jobs:
+  emulator-smoke:
+    name: API ${{ matrix.api-level }} instrumentation release gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [26, 30, 33, 36]
+
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@0f481fcb613427c0f801b606911222b5b6f3083a
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@40fd30fb8d7440372e1316f5d1809ec01dcd3699
+
+      - name: Install emulator image
+        shell: bash
+        env:
+          API_LEVEL: ${{ matrix.api-level }}
+        run: |
+          set -euo pipefail
+          sdkmanager --install \
+            "platform-tools" \
+            "emulator" \
+            "platforms;android-36" \
+            "build-tools;35.0.0" \
+            "system-images;android-${API_LEVEL};google_apis;x86_64"
+          echo "no" | avdmanager create avd --force \
+            --name "ridingmode-release-api-${API_LEVEL}" \
+            --package "system-images;android-${API_LEVEL};google_apis;x86_64" \
+            --device pixel
+
+      - name: Set up pinned Gradle
+        uses: gradle/actions/setup-gradle@3f131e8634966bd73d06cc69884922b02e6faf92
+        with:
+          cache-read-only: true
+
+      - name: Run instrumentation tests
+        shell: bash
+        env:
+          API_LEVEL: ${{ matrix.api-level }}
+        run: |
+          set -euo pipefail
+          sudo chmod 666 /dev/kvm || true
+          nohup emulator -avd "ridingmode-release-api-${API_LEVEL}" \
+            -no-window -no-audio -no-boot-anim \
+            -gpu swiftshader_indirect \
+            -camera-back none -camera-front none \
+            > "$RUNNER_TEMP/emulator-api-${API_LEVEL}.log" 2>&1 &
+          adb wait-for-device
+          timeout 420 bash -c 'until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = "1" ]; do sleep 5; done'
+          adb shell input keyevent 82 || true
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          chmod 0755 gradlew
+          ./gradlew --no-daemon --no-configuration-cache --stacktrace \
+            :app:connectedDebugAndroidTest
+
+      - name: Upload instrumentation evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: RidingMode-V34-release-instrumentation-api-${{ matrix.api-level }}
+          path: |
+            app/build/reports/androidTests/connected/
+            app/build/outputs/androidTest-results/connected/
+            ${{ runner.temp }}/emulator-api-${{ matrix.api-level }}.log
+          if-no-files-found: warn
+          retention-days: 90
+
+  production-aab:
+    name: Signed production-candidate AAB
+    needs: emulator-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment: production
+
+    steps:
+      - name: Require protected release branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/heads/main|refs/heads/master) ;;
+            *) echo "Production candidates are restricted to main/master" >&2; exit 1 ;;
+          esac
+
+      - name: Checkout project
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@0f481fcb613427c0f801b606911222b5b6f3083a
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@40fd30fb8d7440372e1316f5d1809ec01dcd3699
+
+      - name: Install required Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;35.0.0"
+
+      - name: Set up pinned Gradle
+        uses: gradle/actions/setup-gradle@3f131e8634966bd73d06cc69884922b02e6faf92
+        with:
+          cache-read-only: true
+
+      - name: Verify committed Gradle Wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046  gradle/wrapper/gradle-wrapper.jar" | sha256sum --check --strict
+          grep -F "distributionUrl=https\://services.gradle.org/distributions/gradle-8.13-bin.zip" gradle/wrapper/gradle-wrapper.properties
+          grep -F "distributionSha256Sum=20f1b1176237254a6fc204d8434196fa11a4cfb387567519c61556e8710aed78" gradle/wrapper/gradle-wrapper.properties
+          chmod 0755 gradlew
+          ./gradlew --version
+
+      - name: Decode and verify upload keystore
+        shell: bash
+        env:
+          RIDINGMODE_KEYSTORE_BASE64: ${{ secrets.RIDINGMODE_KEYSTORE_BASE64 }}
+          RIDINGMODE_KEYSTORE_PASSWORD: ${{ secrets.RIDINGMODE_KEYSTORE_PASSWORD }}
+          RIDINGMODE_KEY_ALIAS: ${{ secrets.RIDINGMODE_KEY_ALIAS }}
+          RIDINGMODE_KEY_PASSWORD: ${{ secrets.RIDINGMODE_KEY_PASSWORD }}
+          RIDINGMODE_UPLOAD_CERT_SHA256: ${{ secrets.RIDINGMODE_UPLOAD_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          test -n "$RIDINGMODE_KEYSTORE_BASE64"
+          test -n "$RIDINGMODE_KEYSTORE_PASSWORD"
+          test -n "$RIDINGMODE_KEY_ALIAS"
+          test -n "$RIDINGMODE_KEY_PASSWORD"
+          test -n "$RIDINGMODE_UPLOAD_CERT_SHA256"
+          KEYSTORE_PATH="$RUNNER_TEMP/ridingmode-upload.jks"
+          printf '%s' "$RIDINGMODE_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          test -s "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          keytool -list -keystore "$KEYSTORE_PATH" -alias "$RIDINGMODE_KEY_ALIAS" \
+            -storepass:env RIDINGMODE_KEYSTORE_PASSWORD >/dev/null
+          ACTUAL_CERT_SHA256="$(keytool -list -v -keystore "$KEYSTORE_PATH" \
+            -alias "$RIDINGMODE_KEY_ALIAS" -storepass:env RIDINGMODE_KEYSTORE_PASSWORD \
+            | awk -F': ' '/SHA256:/ { gsub(":", "", $2); print tolower($2); exit }')"
+          EXPECTED_CERT_SHA256="$(printf '%s' "$RIDINGMODE_UPLOAD_CERT_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
+          [[ "$EXPECTED_CERT_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test -n "$ACTUAL_CERT_SHA256"
+          test "$ACTUAL_CERT_SHA256" = "$EXPECTED_CERT_SHA256"
+          echo "RIDINGMODE_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+
+      - name: Verify publisher metadata and public privacy policy
+        shell: bash
+        env:
+          RIDINGMODE_LEGAL_NAME: ${{ secrets.RIDINGMODE_LEGAL_NAME }}
+          RIDINGMODE_SUPPORT_EMAIL: ${{ secrets.RIDINGMODE_SUPPORT_EMAIL }}
+          RIDINGMODE_PRIVACY_POLICY_URL: ${{ secrets.RIDINGMODE_PRIVACY_POLICY_URL }}
+        run: |
+          set -euo pipefail
+          test -n "$RIDINGMODE_LEGAL_NAME"
+          test -n "$RIDINGMODE_SUPPORT_EMAIL"
+          test -n "$RIDINGMODE_PRIVACY_POLICY_URL"
+          python3 - <<'PYCODE'
+          import os, re, sys
+          sys.path.insert(0, "scripts")
+          from validate_play_release_evidence import require_https
+          legal = os.environ["RIDINGMODE_LEGAL_NAME"]
+          email = os.environ["RIDINGMODE_SUPPORT_EMAIL"]
+          if not 2 <= len(legal) <= 120 or "\r" in legal or "\n" in legal:
+              raise SystemExit("Invalid publisher legal name")
+          if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+              raise SystemExit("Invalid publisher support email")
+          require_https(os.environ["RIDINGMODE_PRIVACY_POLICY_URL"],
+                        "RIDINGMODE_PRIVACY_POLICY_URL")
+          PYCODE
+          POLICY_HTML="$RUNNER_TEMP/privacy-policy.html"
+          curl --fail --location --retry 4 --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --max-redirs 5 --max-time 30 --max-filesize 2097152 \
+            --output "$POLICY_HTML" "$RIDINGMODE_PRIVACY_POLICY_URL"
+          test -s "$POLICY_HTML"
+          POLICY_HTML="$POLICY_HTML" python3 - <<'PYCODE'
+          import html, os, re
+          from pathlib import Path
+          raw = Path(os.environ["POLICY_HTML"]).read_text(encoding="utf-8", errors="replace")
+          text = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", raw))).strip()
+          if os.environ["RIDINGMODE_LEGAL_NAME"].strip() not in text:
+              raise SystemExit("Public privacy policy does not contain the configured legal name")
+          if os.environ["RIDINGMODE_SUPPORT_EMAIL"].strip() not in text:
+              raise SystemExit("Public privacy policy does not contain the configured support email")
+          PYCODE
+
+      - name: Run production gates and build signed AAB
+        shell: bash
+        env:
+          RIDINGMODE_KEYSTORE_PASSWORD: ${{ secrets.RIDINGMODE_KEYSTORE_PASSWORD }}
+          RIDINGMODE_KEY_ALIAS: ${{ secrets.RIDINGMODE_KEY_ALIAS }}
+          RIDINGMODE_KEY_PASSWORD: ${{ secrets.RIDINGMODE_KEY_PASSWORD }}
+          RIDINGMODE_UPLOAD_CERT_SHA256: ${{ secrets.RIDINGMODE_UPLOAD_CERT_SHA256 }}
+          RIDINGMODE_LEGAL_NAME: ${{ secrets.RIDINGMODE_LEGAL_NAME }}
+          RIDINGMODE_SUPPORT_EMAIL: ${{ secrets.RIDINGMODE_SUPPORT_EMAIL }}
+          RIDINGMODE_PRIVACY_POLICY_URL: ${{ secrets.RIDINGMODE_PRIVACY_POLICY_URL }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_source.py
+          mkdir -p build/policy-tests
+          javac -encoding UTF-8 -d build/policy-tests \
+            app/src/main/java/com/ridingmode/app/RuntimePolicy.java \
+            tools/RuntimePolicyTest.java
+          java -cp build/policy-tests com.ridingmode.app.RuntimePolicyTest
+          python3 tools/RuntimeFlowSourceTest.py
+          python3 tools/ReleaseEvidenceValidatorTest.py
+          python3 tools/PlayReleaseEvidenceValidatorTest.py
+          ./gradlew --no-daemon --no-configuration-cache --stacktrace --warning-mode all \
+            :app:lintRelease \
+            :app:bundleProduction
+
+          AAB='app/build/outputs/bundle/release/app-release.aab'
+          test -f "$AAB"
+          jarsigner -verify -strict -verbose -certs \
+            -keystore "$RIDINGMODE_KEYSTORE_PATH" \
+            -storepass:env RIDINGMODE_KEYSTORE_PASSWORD \
+            "$AAB" | tee "$RUNNER_TEMP/jarsigner-aab-report.txt"
+          CERT_REPORT='app/build/outputs/bundle/release/app-release.certificate.txt'
+          keytool -printcert -jarfile "$AAB" > "$CERT_REPORT"
+          ACTUAL_AAB_CERT_SHA256="$(awk -F': ' '/SHA256:/ { gsub(":", "", $2); print tolower($2); exit }' "$CERT_REPORT")"
+          EXPECTED_CERT_SHA256="$(printf '%s' "$RIDINGMODE_UPLOAD_CERT_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
+          test -n "$ACTUAL_AAB_CERT_SHA256"
+          if [ "$ACTUAL_AAB_CERT_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "Signed AAB certificate does not match the protected upload certificate" >&2
+            exit 1
+          fi
+
+          BUNDLETOOL='bundletool-all-1.18.3.jar'
+          curl --fail --location --retry 4 --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --max-redirs 5 --max-time 90 --max-filesize 52428800 \
+            --output "$RUNNER_TEMP/$BUNDLETOOL" \
+            "https://github.com/google/bundletool/releases/download/1.18.3/$BUNDLETOOL"
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/$BUNDLETOOL" | sha256sum --check --strict
+          java -jar "$RUNNER_TEMP/$BUNDLETOOL" validate --bundle="$AAB"
+
+          test -f app/build/outputs/mapping/release/mapping.txt
+          test -f app/build/outputs/mapping/release/configuration.txt
+          test -f app/build/outputs/mapping/release/usage.txt
+          test -f app/build/outputs/mapping/release/seeds.txt
+          sha256sum "$AAB" > "$AAB.sha256"
+          sha256sum app/build/outputs/mapping/release/mapping.txt \
+            > app/build/outputs/mapping/release/mapping.txt.sha256
+          AAB_SHA256="$(cut -d ' ' -f 1 "$AAB.sha256")"
+          MAPPING_SHA256="$(cut -d ' ' -f 1 app/build/outputs/mapping/release/mapping.txt.sha256)"
+          VERSION_CODE="$(awk '/^[[:space:]]*versionCode[[:space:]]+/ { print $2; exit }' app/build.gradle)"
+          VERSION_NAME="$(sed -n "s/^[[:space:]]*versionName[[:space:]]*'\([^']*\)'.*/\1/p" app/build.gradle | head -n 1)"
+          test "$VERSION_CODE" = "34"
+          test "$VERSION_NAME" = "1.0.34"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          METADATA='app/build/outputs/bundle/release/release-metadata.txt'
+          {
+            echo "schema_version=3"
+            echo "package_name=com.ridingmode.app"
+            echo "git_commit=$GITHUB_SHA"
+            echo "version_code=$VERSION_CODE"
+            echo "version_name=$VERSION_NAME"
+            echo "signed_aab_sha256=$AAB_SHA256"
+            echo "mapping_sha256=$MAPPING_SHA256"
+            echo "publisher_legal_name=$RIDINGMODE_LEGAL_NAME"
+            echo "support_email=$RIDINGMODE_SUPPORT_EMAIL"
+            echo "privacy_policy_url=$RIDINGMODE_PRIVACY_POLICY_URL"
+            echo "upload_certificate_sha256=$ACTUAL_AAB_CERT_SHA256"
+            echo "built_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "$METADATA"
+          sha256sum "$METADATA" > "$METADATA.sha256"
+
+          ATTESTATION='app/build/outputs/bundle/release/release-attestation.jar'
+          PAYLOAD_DIR="$RUNNER_TEMP/release-attestation-payload"
+          mkdir -p "$PAYLOAD_DIR"
+          cp "$METADATA" "$PAYLOAD_DIR/release-metadata.txt"
+          jar --create --file "$ATTESTATION" -C "$PAYLOAD_DIR" release-metadata.txt
+          jarsigner \
+            -keystore "$RIDINGMODE_KEYSTORE_PATH" \
+            -storepass:env RIDINGMODE_KEYSTORE_PASSWORD \
+            -keypass:env RIDINGMODE_KEY_PASSWORD \
+            "$ATTESTATION" "$RIDINGMODE_KEY_ALIAS"
+          jarsigner -verify -strict -verbose -certs \
+            -keystore "$RIDINGMODE_KEYSTORE_PATH" \
+            -storepass:env RIDINGMODE_KEYSTORE_PASSWORD \
+            "$ATTESTATION" | tee "$RUNNER_TEMP/jarsigner-attestation-report.txt"
+          ATTESTATION_CERT_REPORT='app/build/outputs/bundle/release/release-attestation.certificate.txt'
+          keytool -printcert -jarfile "$ATTESTATION" > "$ATTESTATION_CERT_REPORT"
+          ATTESTATION_CERT_SHA256="$(awk -F': ' '/SHA256:/ { gsub(":", "", $2); print tolower($2); exit }' "$ATTESTATION_CERT_REPORT")"
+          test "$ATTESTATION_CERT_SHA256" = "$EXPECTED_CERT_SHA256"
+          sha256sum "$ATTESTATION" > "$ATTESTATION.sha256"
+
+      - name: Upload signed production candidate
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: RidingMode-V34-signed-production-candidate
+          path: |
+            app/build/outputs/bundle/release/app-release.aab
+            app/build/outputs/bundle/release/app-release.aab.sha256
+            app/build/outputs/bundle/release/app-release.certificate.txt
+            app/build/outputs/bundle/release/release-metadata.txt
+            app/build/outputs/bundle/release/release-metadata.txt.sha256
+            app/build/outputs/bundle/release/release-attestation.jar
+            app/build/outputs/bundle/release/release-attestation.jar.sha256
+            app/build/outputs/bundle/release/release-attestation.certificate.txt
+            app/build/outputs/mapping/release/mapping.txt
+            app/build/outputs/mapping/release/mapping.txt.sha256
+            app/build/outputs/mapping/release/configuration.txt
+            app/build/outputs/mapping/release/usage.txt
+            app/build/outputs/mapping/release/seeds.txt
+            app/build/reports/lint-results-release.html
+            app/build/reports/lint-results-release.xml
+            app/build/reports/lint-results-release.txt
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Remove upload keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/ridingmode-upload.jks"

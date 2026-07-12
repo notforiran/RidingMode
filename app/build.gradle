@@ -1,0 +1,178 @@
+plugins {
+    id 'com.android.application'
+}
+
+def envValue = { String name ->
+    String value = System.getenv(name)
+    return value == null ? null : value.trim()
+}
+
+def releaseKeystorePath = envValue('RIDINGMODE_KEYSTORE_PATH')
+def releaseKeystorePassword = envValue('RIDINGMODE_KEYSTORE_PASSWORD')
+def releaseKeyAlias = envValue('RIDINGMODE_KEY_ALIAS')
+def releaseKeyPassword = envValue('RIDINGMODE_KEY_PASSWORD')
+def publisherLegalNameInput = envValue('RIDINGMODE_LEGAL_NAME')
+def publisherSupportEmailInput = envValue('RIDINGMODE_SUPPORT_EMAIL')
+def publisherPrivacyUrlInput = envValue('RIDINGMODE_PRIVACY_POLICY_URL')
+
+def releaseSigningConfigured = [
+        releaseKeystorePath,
+        releaseKeystorePassword,
+        releaseKeyAlias,
+        releaseKeyPassword
+].every { value -> value != null && !value.isEmpty() }
+
+def productionMetadataConfigured = [
+        publisherLegalNameInput,
+        publisherSupportEmailInput,
+        publisherPrivacyUrlInput
+].every { value -> value != null && !value.isEmpty() }
+
+def publisherLegalName = publisherLegalNameInput ?: 'RidingMode development build'
+def publisherSupportEmail = publisherSupportEmailInput ?: 'Not configured in this verification build'
+def publisherPrivacyUrl = publisherPrivacyUrlInput ?: 'Not configured in this verification build'
+
+android {
+    namespace 'com.ridingmode.app'
+    compileSdk 36
+    buildToolsVersion '35.0.0'
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    defaultConfig {
+        applicationId 'com.ridingmode.app'
+        minSdk 26
+        targetSdk 36
+        versionCode 34
+        versionName '1.0.34'
+
+        resValue 'string', 'privacy_developer_name', publisherLegalName
+        resValue 'string', 'privacy_support_email', publisherSupportEmail
+        resValue 'string', 'privacy_policy_url', publisherPrivacyUrl
+        testInstrumentationRunner 'android.test.InstrumentationTestRunner'
+    }
+
+    buildFeatures {
+        buildConfig false
+    }
+
+    signingConfigs {
+        if (releaseSigningConfigured) {
+            release {
+                storeFile file(releaseKeystorePath)
+                storePassword releaseKeystorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (releaseSigningConfigured) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+
+    testOptions {
+        animationsDisabled true
+    }
+
+    lint {
+        abortOnError true
+        checkReleaseBuilds true
+        htmlReport true
+        textReport true
+        xmlReport true
+        warningsAsErrors true
+    }
+}
+
+tasks.register('verifyProductionSigning') {
+    group = 'verification'
+    description = 'Fails unless all production upload-signing inputs are present and the keystore exists.'
+    doLast {
+        if (!releaseSigningConfigured) {
+            throw new GradleException(
+                    'Production signing is not configured. Set RIDINGMODE_KEYSTORE_PATH, '
+                            + 'RIDINGMODE_KEYSTORE_PASSWORD, RIDINGMODE_KEY_ALIAS, and RIDINGMODE_KEY_PASSWORD.')
+        }
+        File keystore = file(releaseKeystorePath)
+        if (!keystore.isFile()) {
+            throw new GradleException('Production keystore file does not exist: ' + keystore)
+        }
+    }
+}
+
+tasks.register('verifyProductionMetadata') {
+    group = 'verification'
+    description = 'Fails unless publisher identity, support email, and a public HTTPS privacy-policy URL are configured.'
+    doLast {
+        if (!productionMetadataConfigured) {
+            throw new GradleException(
+                    'Production publisher metadata is incomplete. Set RIDINGMODE_LEGAL_NAME, '
+                            + 'RIDINGMODE_SUPPORT_EMAIL, and RIDINGMODE_PRIVACY_POLICY_URL.')
+        }
+        if (publisherLegalNameInput.length() < 2 || publisherLegalNameInput.length() > 120) {
+            throw new GradleException('RIDINGMODE_LEGAL_NAME must contain 2 to 120 characters.')
+        }
+        if (publisherLegalNameInput.contains('\r') || publisherLegalNameInput.contains('\n')) {
+            throw new GradleException('RIDINGMODE_LEGAL_NAME must not contain line breaks.')
+        }
+        if (!(publisherSupportEmailInput ==~ /^[^\s@]+@[^\s@]+\.[^\s@]+$/)) {
+            throw new GradleException('RIDINGMODE_SUPPORT_EMAIL must be a valid public email address.')
+        }
+        String normalizedEmail = publisherSupportEmailInput.toLowerCase(java.util.Locale.ROOT)
+        if (normalizedEmail.endsWith('.test') || normalizedEmail.endsWith('.invalid')
+                || normalizedEmail.endsWith('.example') || normalizedEmail.endsWith('.localhost')
+                || normalizedEmail.endsWith('@example.com') || normalizedEmail.endsWith('@example.org')
+                || normalizedEmail.endsWith('@example.net')) {
+            throw new GradleException('RIDINGMODE_SUPPORT_EMAIL must not use a reserved or placeholder domain.')
+        }
+        java.net.URI privacyUri
+        try {
+            privacyUri = new java.net.URI(publisherPrivacyUrlInput)
+        } catch (java.net.URISyntaxException e) {
+            throw new GradleException('RIDINGMODE_PRIVACY_POLICY_URL is not a valid URI.', e)
+        }
+        String privacyHost = privacyUri.host == null
+                ? ''
+                : privacyUri.host.toLowerCase(java.util.Locale.ROOT)
+        if (privacyUri.scheme != 'https' || privacyHost.isEmpty()
+                || privacyUri.userInfo != null || privacyUri.fragment != null) {
+            throw new GradleException(
+                    'RIDINGMODE_PRIVACY_POLICY_URL must be a public HTTPS URL without credentials or fragments.')
+        }
+        if (privacyHost == 'localhost' || privacyHost.endsWith('.localhost')
+                || privacyHost.endsWith('.test') || privacyHost.endsWith('.invalid')
+                || privacyHost.endsWith('.example') || privacyHost == 'example.com'
+                || privacyHost.endsWith('.example.com') || privacyHost == 'example.org'
+                || privacyHost.endsWith('.example.org') || privacyHost == 'example.net'
+                || privacyHost.endsWith('.example.net')) {
+            throw new GradleException('RIDINGMODE_PRIVACY_POLICY_URL must not use a reserved or placeholder domain.')
+        }
+    }
+}
+
+tasks.register('bundleProduction') {
+    group = 'build'
+    description = 'Builds a signed release AAB only after signing and publisher metadata are verified.'
+    dependsOn 'verifyProductionSigning', 'verifyProductionMetadata', 'bundleRelease'
+}
+
+tasks.matching { task -> task.name == 'bundleRelease' }.configureEach {
+    if (releaseSigningConfigured) {
+        dependsOn 'verifyProductionSigning', 'verifyProductionMetadata'
+    }
+    mustRunAfter 'verifyProductionSigning', 'verifyProductionMetadata'
+}

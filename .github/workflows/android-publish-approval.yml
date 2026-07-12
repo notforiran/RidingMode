@@ -1,0 +1,279 @@
+name: Approve RidingMode public publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      signed_release_attestation_url:
+        description: Immutable HTTPS URL of release-attestation.jar from the signed-candidate workflow
+        required: true
+        type: string
+      signed_release_attestation_sha256:
+        description: SHA-256 of the exact signed release-attestation.jar
+        required: true
+        type: string
+      physical_device_report_url:
+        description: Immutable HTTPS URL of the completed physical-device JSON report for the exact signed AAB
+        required: true
+        type: string
+      physical_device_report_sha256:
+        description: SHA-256 of the exact physical-device JSON report
+        required: true
+        type: string
+      play_prelaunch_report_url:
+        description: Immutable HTTPS URL of the raw passed Google Play pre-launch report export
+        required: true
+        type: string
+      play_prelaunch_report_sha256:
+        description: SHA-256 of the exact raw Google Play pre-launch report export
+        required: true
+        type: string
+      play_release_evidence_url:
+        description: Immutable HTTPS URL of the completed structured Play release evidence JSON
+        required: true
+        type: string
+      play_release_evidence_sha256:
+        description: SHA-256 of the exact structured Play release evidence JSON
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ridingmode-public-publish-approval
+  cancel-in-progress: false
+
+jobs:
+  approve-public-publish:
+    name: Generate immutable publish approval
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+
+    steps:
+      - name: Require protected release branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/heads/main|refs/heads/master) ;;
+            *) echo "Publish approval is restricted to main/master" >&2; exit 1 ;;
+          esac
+
+      - name: Checkout project
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@0f481fcb613427c0f801b606911222b5b6f3083a
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Validate signed candidate and external release evidence
+        shell: bash
+        env:
+          SIGNED_RELEASE_ATTESTATION_URL: ${{ inputs.signed_release_attestation_url }}
+          SIGNED_RELEASE_ATTESTATION_SHA256: ${{ inputs.signed_release_attestation_sha256 }}
+          PHYSICAL_DEVICE_REPORT_URL: ${{ inputs.physical_device_report_url }}
+          PHYSICAL_DEVICE_REPORT_SHA256: ${{ inputs.physical_device_report_sha256 }}
+          PLAY_PRELAUNCH_REPORT_URL: ${{ inputs.play_prelaunch_report_url }}
+          PLAY_PRELAUNCH_REPORT_SHA256: ${{ inputs.play_prelaunch_report_sha256 }}
+          PLAY_RELEASE_EVIDENCE_URL: ${{ inputs.play_release_evidence_url }}
+          PLAY_RELEASE_EVIDENCE_SHA256: ${{ inputs.play_release_evidence_sha256 }}
+          RIDINGMODE_UPLOAD_CERT_SHA256: ${{ secrets.RIDINGMODE_UPLOAD_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          test -n "$RIDINGMODE_UPLOAD_CERT_SHA256"
+
+          normalize_sha() {
+            printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]'
+          }
+          ATTESTATION_SHA="$(normalize_sha "$SIGNED_RELEASE_ATTESTATION_SHA256")"
+          DEVICE_SHA="$(normalize_sha "$PHYSICAL_DEVICE_REPORT_SHA256")"
+          PRELAUNCH_SHA="$(normalize_sha "$PLAY_PRELAUNCH_REPORT_SHA256")"
+          PLAY_EVIDENCE_SHA="$(normalize_sha "$PLAY_RELEASE_EVIDENCE_SHA256")"
+          EXPECTED_CERT_SHA="$(normalize_sha "$RIDINGMODE_UPLOAD_CERT_SHA256")"
+          for digest in "$ATTESTATION_SHA" "$DEVICE_SHA" "$PRELAUNCH_SHA" \
+                        "$PLAY_EVIDENCE_SHA" "$EXPECTED_CERT_SHA"; do
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          done
+
+          for url in "$SIGNED_RELEASE_ATTESTATION_URL" "$PHYSICAL_DEVICE_REPORT_URL" \
+                     "$PLAY_PRELAUNCH_REPORT_URL" "$PLAY_RELEASE_EVIDENCE_URL"; do
+            case "$url" in https://*) ;; *) echo "All evidence URLs must use HTTPS" >&2; exit 1 ;; esac
+          done
+
+          mkdir -p publish-approval/evidence
+          ATTESTATION='publish-approval/evidence/release-attestation.jar'
+          DEVICE_REPORT='publish-approval/evidence/physical-device-report.json'
+          PRELAUNCH_FILE='publish-approval/evidence/play-prelaunch-report'
+          PLAY_EVIDENCE='publish-approval/evidence/play-release-evidence.json'
+          curl --fail --location --retry 4 --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --max-redirs 5 --max-time 60 --max-filesize 10485760 \
+            --output "$ATTESTATION" "$SIGNED_RELEASE_ATTESTATION_URL"
+          curl --fail --location --retry 4 --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --max-redirs 5 --max-time 30 --max-filesize 1048576 \
+            --output "$DEVICE_REPORT" "$PHYSICAL_DEVICE_REPORT_URL"
+          curl --fail --location --retry 4 --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --max-redirs 5 --max-time 90 --max-filesize 52428800 \
+            --output "$PRELAUNCH_FILE" "$PLAY_PRELAUNCH_REPORT_URL"
+          curl --fail --location --retry 4 --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            --max-redirs 5 --max-time 30 --max-filesize 1048576 \
+            --output "$PLAY_EVIDENCE" "$PLAY_RELEASE_EVIDENCE_URL"
+          test -s "$ATTESTATION"
+          test -s "$DEVICE_REPORT"
+          test -s "$PRELAUNCH_FILE"
+          test -s "$PLAY_EVIDENCE"
+          test "$(stat -c '%s' "$PRELAUNCH_FILE")" -ge 512
+          printf '%s  %s\n' "$ATTESTATION_SHA" "$ATTESTATION" | sha256sum --check --strict
+          printf '%s  %s\n' "$DEVICE_SHA" "$DEVICE_REPORT" | sha256sum --check --strict
+          printf '%s  %s\n' "$PRELAUNCH_SHA" "$PRELAUNCH_FILE" | sha256sum --check --strict
+          printf '%s  %s\n' "$PLAY_EVIDENCE_SHA" "$PLAY_EVIDENCE" | sha256sum --check --strict
+
+          CERT_TEXT='publish-approval/evidence/release-attestation.certificate.txt'
+          CERT_PEM='publish-approval/evidence/release-attestation.certificate.pem'
+          keytool -printcert -jarfile "$ATTESTATION" > "$CERT_TEXT"
+          keytool -printcert -rfc -jarfile "$ATTESTATION" > "$CERT_PEM"
+          ACTUAL_ATTESTATION_CERT_SHA="$(awk -F': ' '/SHA256:/ { gsub(":", "", $2); print tolower($2); exit }' "$CERT_TEXT")"
+          test -n "$ACTUAL_ATTESTATION_CERT_SHA"
+          test "$ACTUAL_ATTESTATION_CERT_SHA" = "$EXPECTED_CERT_SHA"
+
+          TRUSTSTORE="$RUNNER_TEMP/ridingmode-attestation-truststore.p12"
+          TRUSTSTORE_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          keytool -importcert -noprompt -alias ridingmode-upload \
+            -file "$CERT_PEM" -keystore "$TRUSTSTORE" -storetype PKCS12 \
+            -storepass "$TRUSTSTORE_PASSWORD" >/dev/null
+          jarsigner -verify -strict -verbose -certs \
+            -keystore "$TRUSTSTORE" -storepass "$TRUSTSTORE_PASSWORD" \
+            "$ATTESTATION" | tee publish-approval/evidence/release-attestation-verification.txt
+          rm -f "$TRUSTSTORE"
+
+          ATTESTATION="$ATTESTATION" PRELAUNCH_FILE="$PRELAUNCH_FILE" \
+            EXPECTED_CERT_SHA="$EXPECTED_CERT_SHA" python3 - <<'PYCODE'
+          import datetime as dt
+          import json
+          import os
+          import re
+          import zipfile
+          from pathlib import Path
+
+          sha256_re = re.compile(r"^[0-9a-f]{64}$")
+          commit_re = re.compile(r"^[0-9a-f]{40}$")
+          with zipfile.ZipFile(os.environ["ATTESTATION"]) as archive:
+              names = archive.namelist()
+              if names.count("release-metadata.txt") != 1:
+                  raise SystemExit("Signed attestation must contain exactly one release-metadata.txt")
+              if any(name.startswith("/") or ".." in Path(name).parts for name in names):
+                  raise SystemExit("Unsafe path in signed release attestation")
+              raw_metadata = archive.read("release-metadata.txt").decode("utf-8")
+
+          values = {}
+          for raw in raw_metadata.splitlines():
+              if not raw or raw.startswith("#"):
+                  continue
+              if "=" not in raw:
+                  raise SystemExit("Malformed signed release metadata line")
+              key, value = raw.split("=", 1)
+              if key in values or not re.fullmatch(r"[a-z][a-z0-9_]*", key):
+                  raise SystemExit("Duplicate or invalid signed release metadata key")
+              values[key] = value.strip()
+
+          required = {
+              "schema_version", "package_name", "git_commit", "version_code",
+              "version_name", "signed_aab_sha256", "mapping_sha256",
+              "publisher_legal_name", "support_email", "privacy_policy_url",
+              "upload_certificate_sha256", "built_at_utc"
+          }
+          if set(values) != required:
+              raise SystemExit("Signed release metadata keys do not match the V34 contract")
+          if values["schema_version"] != "3":
+              raise SystemExit("Unsupported signed release metadata schema")
+          if values["package_name"] != "com.ridingmode.app":
+              raise SystemExit("Unexpected application package in signed release metadata")
+          if values["version_code"] != "34" or values["version_name"] != "1.0.34":
+              raise SystemExit("Signed release metadata version does not match V34")
+          if not commit_re.fullmatch(values["git_commit"]):
+              raise SystemExit("Invalid Git commit in signed release metadata")
+          for field in ("signed_aab_sha256", "mapping_sha256", "upload_certificate_sha256"):
+              if not sha256_re.fullmatch(values[field]):
+                  raise SystemExit(f"Invalid SHA-256 in signed release metadata: {field}")
+          if values["upload_certificate_sha256"] != os.environ["EXPECTED_CERT_SHA"]:
+              raise SystemExit("Signed release metadata certificate does not match protected certificate")
+          if not values["publisher_legal_name"] or "@" not in values["support_email"]:
+              raise SystemExit("Signed publisher identity is incomplete")
+          if not values["privacy_policy_url"].startswith("https://"):
+              raise SystemExit("Signed privacy policy URL must use HTTPS")
+          try:
+              built_at = dt.datetime.fromisoformat(values["built_at_utc"].replace("Z", "+00:00"))
+          except ValueError as exc:
+              raise SystemExit(f"Invalid signed candidate build timestamp: {exc}")
+          now = dt.datetime.now(dt.timezone.utc)
+          if built_at.tzinfo is None or built_at.utcoffset() != dt.timedelta(0):
+              raise SystemExit("Signed candidate build timestamp must use UTC")
+          if built_at > now + dt.timedelta(minutes=5) or built_at < now - dt.timedelta(days=30):
+              raise SystemExit("Signed candidate build timestamp is outside the 30-day approval window")
+
+          prelaunch = Path(os.environ["PRELAUNCH_FILE"]).read_bytes()[:4096].lstrip()
+          known_format = (prelaunch.startswith(b"%PDF-") or prelaunch.startswith(b"PK\x03\x04")
+              or prelaunch.startswith(b"{") or prelaunch.startswith(b"[")
+              or b"<html" in prelaunch.lower() or b"<!doctype html" in prelaunch.lower())
+          if not known_format:
+              raise SystemExit("Pre-launch report format must be PDF, ZIP, JSON or HTML")
+
+          Path("publish-approval/evidence/release-metadata.txt").write_text(raw_metadata, encoding="utf-8")
+          Path("publish-approval/validated-release.json").write_text(
+              json.dumps(values, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+          PYCODE
+
+          RELEASE_COMMIT="$(python3 -c 'import json; print(json.load(open("publish-approval/validated-release.json"))["git_commit"])')"
+          AAB_SHA="$(python3 -c 'import json; print(json.load(open("publish-approval/validated-release.json"))["signed_aab_sha256"])')"
+          PRIVACY_URL="$(python3 -c 'import json; print(json.load(open("publish-approval/validated-release.json"))["privacy_policy_url"])')"
+          LEGAL_NAME="$(python3 -c 'import json; print(json.load(open("publish-approval/validated-release.json"))["publisher_legal_name"])')"
+          SUPPORT_EMAIL="$(python3 -c 'import json; print(json.load(open("publish-approval/validated-release.json"))["support_email"])')"
+
+          python3 scripts/validate_release_evidence.py \
+            --report "$DEVICE_REPORT" \
+            --expected-version-code 34 \
+            --expected-version-name 1.0.34 \
+            --expected-git-commit "$RELEASE_COMMIT" \
+            --expected-artifact-sha256 "$AAB_SHA"
+          python3 scripts/validate_play_release_evidence.py \
+            --report "$PLAY_EVIDENCE" \
+            --expected-version-code 34 \
+            --expected-version-name 1.0.34 \
+            --expected-git-commit "$RELEASE_COMMIT" \
+            --expected-aab-sha256 "$AAB_SHA" \
+            --expected-prelaunch-sha256 "$PRELAUNCH_SHA" \
+            --expected-upload-certificate-sha256 "$EXPECTED_CERT_SHA" \
+            --expected-privacy-policy-url "$PRIVACY_URL" \
+            --expected-legal-name "$LEGAL_NAME" \
+            --expected-support-email "$SUPPORT_EMAIL"
+
+          {
+            echo "status=APPROVED_FOR_PUBLIC_PUBLISH"
+            echo "release_git_commit=$RELEASE_COMMIT"
+            echo "version_code=34"
+            echo "version_name=1.0.34"
+            echo "approved_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "signed_release_attestation_url=$SIGNED_RELEASE_ATTESTATION_URL"
+            echo "signed_release_attestation_sha256=$ATTESTATION_SHA"
+            echo "signed_aab_sha256=$AAB_SHA"
+            echo "physical_device_report_url=$PHYSICAL_DEVICE_REPORT_URL"
+            echo "physical_device_report_sha256=$DEVICE_SHA"
+            echo "play_prelaunch_report_url=$PLAY_PRELAUNCH_REPORT_URL"
+            echo "play_prelaunch_report_sha256=$PRELAUNCH_SHA"
+            echo "play_release_evidence_url=$PLAY_RELEASE_EVIDENCE_URL"
+            echo "play_release_evidence_sha256=$PLAY_EVIDENCE_SHA"
+            echo "upload_certificate_sha256=$EXPECTED_CERT_SHA"
+          } > publish-approval/publish-approval.txt
+          sha256sum publish-approval/publish-approval.txt > publish-approval/publish-approval.txt.sha256
+
+      - name: Upload publish approval
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: RidingMode-V34-public-publish-approval
+          path: publish-approval/
+          if-no-files-found: error
+          retention-days: 365
