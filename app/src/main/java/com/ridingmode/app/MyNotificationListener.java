@@ -18,6 +18,8 @@ import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.util.Log;
 
+import androidx.annotation.RequiresApi;
+
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -258,7 +260,7 @@ public class MyNotificationListener extends NotificationListenerService {
         for (String person : people) addIdentityCandidate(candidates, person);
     }
 
-    @android.annotation.TargetApi(28)
+    @RequiresApi(28)
     @SuppressWarnings("deprecation") // Typed Bundle access exists only on API 33+.
     private void addPersonCandidates(List<String> candidates, Bundle extras) {
         ArrayList<Person> people;
@@ -281,7 +283,7 @@ public class MyNotificationListener extends NotificationListenerService {
         }
     }
 
-    @android.annotation.TargetApi(31)
+    @RequiresApi(31)
     @SuppressWarnings("deprecation") // Typed Bundle access exists only on API 33+.
     private void addCallStylePersonCandidate(List<String> candidates, Bundle extras) {
         if (extras == null) return;
@@ -647,17 +649,17 @@ public class MyNotificationListener extends NotificationListenerService {
         return false;
     }
 
-    @android.annotation.TargetApi(31)
+    @RequiresApi(31)
     private static boolean hasCallStyleAnswerIntent(Notification notification) {
         return hasCallStyleIntent(notification, Notification.EXTRA_ANSWER_INTENT);
     }
 
-    @android.annotation.TargetApi(31)
+    @RequiresApi(31)
     private static boolean hasCallStyleIntent(Notification notification, String key) {
         return getCallStylePendingIntent(notification, key) != null;
     }
 
-    @android.annotation.TargetApi(31)
+    @RequiresApi(31)
     @SuppressWarnings("deprecation") // Typed Bundle access exists only on API 33+.
     private static PendingIntent getCallStylePendingIntent(Notification notification, String key) {
         if (notification == null || notification.extras == null || key == null) return null;
@@ -723,7 +725,7 @@ public class MyNotificationListener extends NotificationListenerService {
         return false;
     }
 
-    @android.annotation.TargetApi(31)
+    @RequiresApi(31)
     private static boolean performCallStyleIntent(Notification notification, int requestedAction) {
         if (notification == null || notification.extras == null) return false;
         String key;

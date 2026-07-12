@@ -38,16 +38,17 @@ for path in xml_files:
 # Build contract.
 app_gradle = read(APP / "build.gradle")
 root_gradle = read(ROOT / "build.gradle")
+gradle_properties = read(ROOT / "gradle.properties")
 required_build_fragments = {
-    "compileSdk 36": app_gradle,
-    "buildToolsVersion '35.0.0'": app_gradle,
-    "targetSdk 36": app_gradle,
-    "minSdk 26": app_gradle,
-    "versionCode 34": app_gradle,
-    "versionName '1.0.34'": app_gradle,
-    "minifyEnabled true": app_gradle,
-    "shrinkResources true": app_gradle,
-    "abortOnError true": app_gradle,
+    "compileSdk = 36": app_gradle,
+    "buildToolsVersion = '35.0.0'": app_gradle,
+    "targetSdk = 36": app_gradle,
+    "minSdk = 26": app_gradle,
+    "versionCode = 34": app_gradle,
+    "versionName = '1.0.34'": app_gradle,
+    "minifyEnabled = true": app_gradle,
+    "shrinkResources = true": app_gradle,
+    "abortOnError = true": app_gradle,
     "verifyProductionSigning": app_gradle,
     "verifyProductionMetadata": app_gradle,
     "bundleProduction": app_gradle,
@@ -55,16 +56,23 @@ required_build_fragments = {
     "RIDINGMODE_LEGAL_NAME": app_gradle,
     "RIDINGMODE_SUPPORT_EMAIL": app_gradle,
     "RIDINGMODE_PRIVACY_POLICY_URL": app_gradle,
-    "warningsAsErrors true": app_gradle,
+    "warningsAsErrors = true": app_gradle,
     "testInstrumentationRunner 'android.test.InstrumentationTestRunner'": app_gradle,
-    "animationsDisabled true": app_gradle,
+    "animationsDisabled = true": app_gradle,
     "version '8.13.2'": root_gradle,
     "gradleVersion = '8.13'": root_gradle,
     "distributionSha256Sum": root_gradle,
+    "android.useAndroidX=true": gradle_properties,
+    "disable 'AndroidGradlePluginVersion'": app_gradle,
 }
 for fragment, text in required_build_fragments.items():
     if fragment not in text:
         fail(f"Missing required build setting: {fragment}")
+
+if "@android.annotation.TargetApi" in read(JAVA / "com/ridingmode/app/MyNotificationListener.java"):
+    fail("MyNotificationListener must use @RequiresApi instead of @TargetApi")
+if "NewerGradleAvailable" in app_gradle:
+    fail("Unknown lint issue id NewerGradleAvailable must not be configured")
 
 # Manifest security and component contract.
 try:

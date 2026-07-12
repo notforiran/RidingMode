@@ -33,21 +33,21 @@ def publisherSupportEmail = publisherSupportEmailInput ?: 'Not configured in thi
 def publisherPrivacyUrl = publisherPrivacyUrlInput ?: 'Not configured in this verification build'
 
 android {
-    namespace 'com.ridingmode.app'
-    compileSdk 36
-    buildToolsVersion '35.0.0'
+    namespace = 'com.ridingmode.app'
+    compileSdk = 36
+    buildToolsVersion = '35.0.0'
 
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_17
-        targetCompatibility JavaVersion.VERSION_17
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
     }
 
     defaultConfig {
-        applicationId 'com.ridingmode.app'
-        minSdk 26
-        targetSdk 36
-        versionCode 34
-        versionName '1.0.34'
+        applicationId = 'com.ridingmode.app'
+        minSdk = 26
+        targetSdk = 36
+        versionCode = 34
+        versionName = '1.0.34'
 
         resValue 'string', 'privacy_developer_name', publisherLegalName
         resValue 'string', 'privacy_support_email', publisherSupportEmail
@@ -56,48 +56,48 @@ android {
     }
 
     buildFeatures {
-        buildConfig false
+        buildConfig = false
     }
 
     signingConfigs {
         if (releaseSigningConfigured) {
             release {
-                storeFile file(releaseKeystorePath)
-                storePassword releaseKeystorePassword
-                keyAlias releaseKeyAlias
-                keyPassword releaseKeyPassword
+                storeFile = file(releaseKeystorePath)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
     }
 
     buildTypes {
         debug {
-            minifyEnabled false
+            minifyEnabled = false
         }
         release {
-            minifyEnabled true
-            shrinkResources true
+            minifyEnabled = true
+            shrinkResources = true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             if (releaseSigningConfigured) {
-                signingConfig signingConfigs.release
+                signingConfig = signingConfigs.release
             }
         }
     }
 
     testOptions {
-        animationsDisabled true
+        animationsDisabled = true
     }
 
     lint {
-        abortOnError true
-        checkReleaseBuilds true
-        htmlReport true
-        textReport true
-        xmlReport true
-        warningsAsErrors true
+        abortOnError = true
+        checkReleaseBuilds = true
+        htmlReport = true
+        textReport = true
+        xmlReport = true
+        warningsAsErrors = true
         // AGP 8.13.2 officially defaults to Gradle 8.13. Keep the verified
         // wrapper pinned and ignore only the non-actionable update notice.
-        disable 'NewerGradleAvailable'
+        disable 'AndroidGradlePluginVersion'
     }
 }
 
