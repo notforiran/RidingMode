@@ -2,7 +2,7 @@ package com.ridingmode.app;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
-import android.annotation.RequiresApi;
+import androidx.annotation.RequiresApi;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.os.Build;

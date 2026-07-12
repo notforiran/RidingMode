@@ -3,7 +3,7 @@ package com.ridingmode.app;
 import android.Manifest;
 import android.app.Activity;
 import android.annotation.SuppressLint;
-import android.annotation.RequiresApi;
+import androidx.annotation.RequiresApi;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;

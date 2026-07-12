@@ -101,6 +101,11 @@ android {
     }
 }
 
+
+dependencies {
+    implementation 'androidx.annotation:annotation:1.10.0'
+}
+
 tasks.register('verifyProductionSigning') {
     group = 'verification'
     description = 'Fails unless all production upload-signing inputs are present and the keystore exists.'
