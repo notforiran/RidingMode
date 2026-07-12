@@ -267,13 +267,16 @@ require("ActivityNotFoundException" in picker,
         "Contact picker must fail safely when no handler exists")
 
 
-# API 36 navigation and instrumentation release gates.
-require('android:enableOnBackInvokedCallback="true"' in MANIFEST,
-        "Predictive back is not enabled for target API 36")
-require("registerBackNavigationCallback()" in ACTIVITY
-        and "OnBackInvokedDispatcher.PRIORITY_DEFAULT" in ACTIVITY
-        and "unregisterBackNavigationCallback()" in ACTIVITY,
-        "API 33+ back navigation callback lifecycle is incomplete")
+# Stable launcher navigation and Android 15 startup hardening.
+require('android:enableOnBackInvokedCallback="false"' in MANIFEST,
+        "Single-activity launcher must use the stable framework back path")
+require("OnBackInvokedDispatcher" not in ACTIVITY
+        and "requestWindowFeature" not in ACTIVITY,
+        "Launcher still references fragile platform startup APIs")
+require("applyApprovedFullScreenDesignSafely" in ACTIVITY
+        and "registerServiceStateReceiverSafely" in ACTIVITY
+        and "runStartupStep" in ACTIVITY,
+        "Android 15 launcher startup hardening is incomplete")
 SMOKE = (ROOT / "app/src/androidTest/java/com/ridingmode/app/ProductionSmokeTest.java").read_text(encoding="utf-8")
 require("testManifestSecurityContract" in SMOKE
         and "testEncryptedContactRoundTrip" in SMOKE

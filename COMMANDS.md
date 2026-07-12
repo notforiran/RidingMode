@@ -1,4 +1,4 @@
-# Ride mode voice commands — V34
+# Ride mode voice commands — V35
 
 Commands are normalized for common recognition variants. High-risk call actions require exact supported phrases and either valid confidence metadata or the restricted no-confidence policy.
 

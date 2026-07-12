@@ -1,4 +1,4 @@
-# RidingMode V34 GitHub Actions
+# RidingMode V35 GitHub Actions
 
 ## Verification workflow
 
@@ -6,9 +6,9 @@
 
 Artifacts:
 
-- `RidingMode-V34-verification-build`
-- `RidingMode-V34-instrumentation-api-26`
-- `RidingMode-V34-instrumentation-api-36`
+- `RidingMode-V35-verification-build`
+- `RidingMode-V35-instrumentation-api-26`
+- `RidingMode-V35-instrumentation-api-36`
 
 ## Signed production-candidate workflow
 
@@ -21,7 +21,7 @@ Artifacts:
 - reachable HTTPS privacy policy containing the configured legal name and support email;
 - successful `lintRelease`, R8, signing, certificate verification and `bundletool validate`.
 
-It creates the exact signed AAB first and emits `release-attestation.jar`. That attestation contains the candidate metadata and is signed with the protected upload key, so later approval cannot substitute a different AAB, commit or certificate. The workflow creates `RidingMode-V34-signed-production-candidate`; it does not grant public-publish approval.
+It creates the exact signed AAB first and emits `release-attestation.jar`. That attestation contains the candidate metadata and is signed with the protected upload key, so later approval cannot substitute a different AAB, commit or certificate. The workflow creates `RidingMode-V35-signed-production-candidate`; it does not grant public-publish approval.
 
 ## Public-publish approval workflow
 

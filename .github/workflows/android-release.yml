@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api-level: [26, 30, 33, 36]
+        api-level: [26, 30, 33, 35, 36]
 
     steps:
       - name: Checkout project
@@ -69,8 +69,16 @@ jobs:
             -gpu swiftshader_indirect \
             -camera-back none -camera-front none \
             > "$RUNNER_TEMP/emulator-api-${API_LEVEL}.log" 2>&1 &
-          adb wait-for-device
-          timeout 420 bash -c 'until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = "1" ]; do sleep 5; done'
+          EMULATOR_PID=$!
+          trap 'cat "$RUNNER_TEMP/emulator-api-${API_LEVEL}.log" || true; kill "$EMULATOR_PID" 2>/dev/null || true' EXIT
+          if ! timeout 180 adb wait-for-device; then
+            echo "Emulator API ${API_LEVEL} did not expose adb within 180 seconds" >&2
+            exit 1
+          fi
+          if ! timeout 420 bash -c 'until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = "1" ]; do sleep 5; done'; then
+            echo "Emulator API ${API_LEVEL} did not complete boot within 420 seconds" >&2
+            exit 1
+          fi
           adb shell input keyevent 82 || true
           adb shell settings put global window_animation_scale 0
           adb shell settings put global transition_animation_scale 0
@@ -83,7 +91,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: RidingMode-V34-release-instrumentation-api-${{ matrix.api-level }}
+          name: RidingMode-V35-release-instrumentation-api-${{ matrix.api-level }}
           path: |
             app/build/reports/androidTests/connected/
             app/build/outputs/androidTest-results/connected/
@@ -277,7 +285,7 @@ jobs:
           VERSION_CODE="$(awk '/^[[:space:]]*versionCode[[:space:]]+/ { print $2; exit }' app/build.gradle)"
           VERSION_NAME="$(sed -n "s/^[[:space:]]*versionName[[:space:]]*'\([^']*\)'.*/\1/p" app/build.gradle | head -n 1)"
           test "$VERSION_CODE" = "34"
-          test "$VERSION_NAME" = "1.0.34"
+          test "$VERSION_NAME" = "1.0.35"
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
           METADATA='app/build/outputs/bundle/release/release-metadata.txt'
           {
@@ -319,7 +327,7 @@ jobs:
       - name: Upload signed production candidate
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: RidingMode-V34-signed-production-candidate
+          name: RidingMode-V35-signed-production-candidate
           path: |
             app/build/outputs/bundle/release/app-release.aab
             app/build/outputs/bundle/release/app-release.aab.sha256

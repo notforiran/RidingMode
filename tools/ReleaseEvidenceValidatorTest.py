@@ -49,8 +49,8 @@ def valid_report() -> dict:
         "schemaVersion": 1,
         "completedAtUtc": "2026-07-12T10:00:00Z",
         "app": {
-            "versionCode": 34,
-            "versionName": "1.0.34",
+            "versionCode": 35,
+            "versionName": "1.0.35",
             "gitCommit": EXPECTED_COMMIT,
             "testedArtifactSha256": EXPECTED_ARTIFACT,
         },
@@ -62,8 +62,8 @@ def valid_report() -> dict:
 def validate(report: dict) -> None:
     validate_report(
         report,
-        34,
-        "1.0.34",
+        35,
+        "1.0.35",
         EXPECTED_COMMIT,
         EXPECTED_ARTIFACT,
         now=NOW,

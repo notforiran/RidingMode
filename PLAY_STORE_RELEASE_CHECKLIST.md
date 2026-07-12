@@ -1,8 +1,8 @@
-# Ride mode V34 Play Store release checklist
+# Ride mode V35 Play Store release checklist
 
 ## Source-controlled and automated gates
 
-- [x] `versionCode 34`, `versionName 1.0.34`, `targetSdk 36`, `minSdk 26`.
+- [x] `versionCode 35`, `versionName 1.0.35`, `targetSdk 36`, `minSdk 26`.
 - [x] API 36-compatible AGP 8.13.2, Gradle 8.13 and Build Tools 35.0.0 are pinned; the committed Wrapper bootstrap JAR is hash-verified.
 - [x] Release lint is configured to treat warnings as errors.
 - [x] R8 and resource shrinking are enabled.
@@ -17,7 +17,7 @@
 
 ## Create the signed candidate
 
-- [ ] Confirm `versionCode 34` has not already been used in Play Console.
+- [ ] Confirm `versionCode 35` has not already been used in Play Console.
 - [ ] Run `android-release.yml` from protected `main` or `master`.
 - [ ] Confirm API 36 instrumentation, `lintRelease`, R8, signing, certificate validation and `bundletool validate` pass.
 - [ ] Preserve the signed AAB, `release-attestation.jar`, mapping files and SHA-256 files from the candidate artifact.

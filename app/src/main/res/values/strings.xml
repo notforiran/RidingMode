@@ -95,4 +95,8 @@ Hands-free call permissions are optional and are requested only when you choose 
 This build contains no advertising, analytics, account system, proprietary backend, or Internet permission. Notification content is not retained. Priority contacts and preferences remain until removed, reset, app storage is cleared, or the app is uninstalled.
 
 Device speech-recognition and text-to-speech providers are separate services governed by their own privacy practices. Ride mode does not sell user data.</string>
+    <string name="debug_crash_title">Previous verification build crash</string>
+    <string name="copy_report">Copy report</string>
+    <string name="retry_normal_startup">Retry startup</string>
+    <string name="report_copied">Crash report copied</string>
 </resources>

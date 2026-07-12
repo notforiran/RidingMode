@@ -44,8 +44,8 @@ required_build_fragments = {
     "buildToolsVersion = '35.0.0'": app_gradle,
     "targetSdk = 36": app_gradle,
     "minSdk = 26": app_gradle,
-    "versionCode = 34": app_gradle,
-    "versionName = '1.0.34'": app_gradle,
+    "versionCode = 35": app_gradle,
+    "versionName = '1.0.35'": app_gradle,
     "minifyEnabled = true": app_gradle,
     "shrinkResources = true": app_gradle,
     "abortOnError = true": app_gradle,
@@ -86,12 +86,14 @@ try:
             "usesCleartextTraffic": "false",
             "dataExtractionRules": "@xml/data_extraction_rules",
             "fullBackupContent": "@xml/backup_rules",
-            "enableOnBackInvokedCallback": "true",
+            "enableOnBackInvokedCallback": "false",
         }
         for attr, expected in expected_app_attrs.items():
             actual = app_node.get(ANDROID_NS + attr)
             if actual != expected:
                 fail(f"Manifest application {attr} must be {expected}, got {actual!r}")
+        if app_node.get(ANDROID_NS + "name") != ".RidingModeApplication":
+            fail("Manifest must install RidingModeApplication for debug crash diagnostics")
 
         components = {}
         for tag in ("activity", "service", "receiver", "provider"):
@@ -356,9 +358,9 @@ for fragment, source_name, source_text in (
     ("hasElapsedDeadline", "RuntimePolicy.java", runtime_policy),
 ):
     if fragment not in source_text:
-        fail(f"Missing V34 safety behavior in {source_name}: {fragment}")
+        fail(f"Missing V35 safety behavior in {source_name}: {fragment}")
 
-# V34 regression guards for lifecycle, call safety, recognizer bounds, and privacy.
+# V35 regression guards for lifecycle, call safety, recognizer bounds, and privacy.
 if "CALL_NOTIFICATION_TTL_MS" in notification_listener:
     fail("Call notification state must not expire on a fixed TTL")
 if 'speakSystem("Calling ' in foreground_service:
@@ -491,10 +493,10 @@ for fragment in (
 
 # Release documentation must describe the exact current version.
 for path_name, required_fragment in (
-    ("PRIVACY_POLICY.md", "version 1.0.34"),
-    ("README_BUILD.md", "versionCode: `34`"),
-    ("PLAY_STORE_RELEASE_CHECKLIST.md", "versionCode 34"),
-    ("V34_PRODUCTION_AUDIT.md", "V34"),
+    ("PRIVACY_POLICY.md", "version 1.0.35"),
+    ("README_BUILD.md", "versionCode: `35`"),
+    ("PLAY_STORE_RELEASE_CHECKLIST.md", "versionCode 35"),
+    ("V35_ANDROID15_STARTUP_AUDIT.md", "V35"),
 ):
     if required_fragment not in read(ROOT / path_name):
         fail(f"Release documentation is stale: {path_name} missing {required_fragment}")
@@ -528,7 +530,7 @@ for relative in (
     "DATA_SAFETY_NOTES.md",
     "PLAY_STORE_RELEASE_CHECKLIST.md",
     "PLAY_CONSOLE_SUBMISSION.md",
-    "V34_PRODUCTION_AUDIT.md",
+    "V35_ANDROID15_STARTUP_AUDIT.md",
     "scripts/validate_release_evidence.py",
     "release-evidence/physical-device-report.template.json",
     "release-evidence/README.md",
@@ -540,7 +542,7 @@ for relative in (
     if not (ROOT / relative).is_file():
         fail(f"Missing required file: {relative}")
 
-# V34 automated and external release gates must be committed and fail closed.
+# V35 automated and external release gates must be committed and fail closed.
 build_workflow = read(ROOT / ".github/workflows/android-build.yml")
 release_workflow = read(ROOT / ".github/workflows/android-release.yml")
 publish_workflow = read(ROOT / ".github/workflows/android-publish-approval.yml")
@@ -553,10 +555,10 @@ for fragment in (
     ":app:connectedDebugAndroidTest",
     "python3 tools/ReleaseEvidenceValidatorTest.py",
     "python3 tools/PlayReleaseEvidenceValidatorTest.py",
-    "api-level: [26, 36]",
+    "api-level: [35]",
 ):
     if fragment not in build_workflow:
-        fail(f"Build workflow is missing V34 emulator gate: {fragment}")
+        fail(f"Build workflow is missing V35 Android 15 emulator gate: {fragment}")
 for fragment in (
     "needs: emulator-smoke",
     "release-attestation.jar",
@@ -591,7 +593,7 @@ for fragment in (
     "keytool -printcert -rfc -jarfile",
     "-storetype PKCS12",
     "ridingmode-attestation-truststore.p12",
-    "Signed release metadata keys do not match the V34 contract",
+    "Signed release metadata keys do not match the V35 contract",
     "validate_release_evidence.py",
     "validate_play_release_evidence.py",
     '"signed_aab_sha256"',
@@ -606,8 +608,17 @@ for forbidden in (
 ):
     if forbidden in publish_workflow:
         fail(f"Publish approval must use structured Play evidence, not manual booleans: {forbidden}")
-if publish_workflow.count('echo "version_name=1.0.34"') != 1:
+if publish_workflow.count('echo "version_name=1.0.35"') != 1:
     fail("Publish approval must emit version_name exactly once")
+
+debug_application = read(JAVA / "com/ridingmode/app/RidingModeApplication.java")
+for fragment, source_text in (
+    ("DebugCrashStore.install", debug_application),
+    ("showDebugCrashReport", main_activity_current),
+    ("debugRecoveryMode", main_activity_current),
+):
+    if fragment not in source_text:
+        fail(f"Debug-only on-device crash diagnostics are missing: {fragment}")
 
 for fragment in (
     "testMainActivityStarts",
@@ -617,13 +628,22 @@ for fragment in (
 ):
     if fragment not in smoke_test:
         fail(f"Instrumentation smoke suite is missing: {fragment}")
-for fragment in (
+for forbidden_fragment in (
     "registerBackNavigationCallback",
     "unregisterBackNavigationCallback",
-    "OnBackInvokedDispatcher.PRIORITY_DEFAULT",
+    "OnBackInvokedDispatcher",
+    "requestWindowFeature",
 ):
-    if fragment not in main_activity_current:
-        fail(f"Predictive-back integration is missing: {fragment}")
+    if forbidden_fragment in main_activity_current:
+        fail(f"Launcher startup must not use fragile navigation/window API: {forbidden_fragment}")
+for required_fragment in (
+    "applyApprovedFullScreenDesignSafely",
+    "registerServiceStateReceiverSafely",
+    "runStartupStep",
+    "Context.RECEIVER_NOT_EXPORTED",
+):
+    if required_fragment not in main_activity_current:
+        fail(f"Launcher startup hardening is missing: {required_fragment}")
 
 user_preferences = read(JAVA / "com/ridingmode/app/UserPreferences.java")
 secure_value_store = read(JAVA / "com/ridingmode/app/SecureValueStore.java")

@@ -1,7 +1,7 @@
-# RidingMode V34 production build
+# RidingMode V35 production build
 
-- versionCode: `34`
-- versionName: `1.0.34`
+- versionCode: `35`
+- versionName: `1.0.35`
 - minSdk: `26`
 - compileSdk / targetSdk: `36`
 - Android Gradle Plugin: `8.13.2`

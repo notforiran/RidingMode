@@ -101,7 +101,7 @@ jobs:
       - name: Upload verification artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: RidingMode-V34-verification-build
+          name: RidingMode-V35-verification-build
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             app/build/outputs/apk/debug/app-debug.apk.sha256
@@ -119,15 +119,15 @@ jobs:
           retention-days: 14
 
   emulator-smoke:
+    name: Instrumentation smoke Android 15 API ${{ matrix.api-level }}
     if: github.event_name == 'workflow_dispatch'
-    name: Instrumentation smoke API ${{ matrix.api-level }}
     needs: verify-android
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        api-level: [26, 36]
+        api-level: [35]
 
     steps:
       - name: Checkout project
@@ -175,8 +175,16 @@ jobs:
             -gpu swiftshader_indirect \
             -camera-back none -camera-front none \
             > "$RUNNER_TEMP/emulator-${{ matrix.api-level }}.log" 2>&1 &
-          adb wait-for-device
-          timeout 360 bash -c 'until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = "1" ]; do sleep 5; done'
+          EMULATOR_PID=$!
+          trap 'cat "$RUNNER_TEMP/emulator-${{ matrix.api-level }}.log" || true; kill "$EMULATOR_PID" 2>/dev/null || true' EXIT
+          if ! timeout 180 adb wait-for-device; then
+            echo "Emulator did not expose adb within 180 seconds" >&2
+            exit 1
+          fi
+          if ! timeout 360 bash -c 'until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" = "1" ]; do sleep 5; done'; then
+            echo "Android 15 emulator did not complete boot within 360 seconds" >&2
+            exit 1
+          fi
           adb shell input keyevent 82 || true
           adb shell settings put global window_animation_scale 0
           adb shell settings put global transition_animation_scale 0
@@ -189,7 +197,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: RidingMode-V34-instrumentation-api-${{ matrix.api-level }}
+          name: RidingMode-V35-instrumentation-api-${{ matrix.api-level }}
           path: |
             app/build/reports/androidTests/connected/
             app/build/outputs/androidTest-results/connected/

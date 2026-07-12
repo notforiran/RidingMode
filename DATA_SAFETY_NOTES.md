@@ -1,4 +1,4 @@
-# Google Play Data Safety preparation — Ride mode V34
+# Google Play Data Safety preparation — Ride mode V35
 
 This document describes source-controlled behavior. Final answers must be verified against the exact signed AAB and the speech-recognition/text-to-speech providers used during testing.
 

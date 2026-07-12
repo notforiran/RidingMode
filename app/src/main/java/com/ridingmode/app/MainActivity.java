@@ -3,12 +3,13 @@ package com.ridingmode.app;
 import android.Manifest;
 import android.app.Activity;
 import android.annotation.SuppressLint;
-import androidx.annotation.RequiresApi;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
@@ -29,8 +30,6 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
-import android.window.OnBackInvokedCallback;
-import android.window.OnBackInvokedDispatcher;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -70,7 +69,7 @@ public class MainActivity extends Activity {
     private boolean pendingStartAfterNotificationSettings;
     private boolean microphoneDisclosureShownThisSession;
     private boolean serviceStateReceiverRegistered;
-    private Object backInvokedCallback;
+    private boolean debugRecoveryMode;
     private int contactsDrawerAnimationGeneration;
     private int commandsDrawerAnimationGeneration;
     private final BroadcastReceiver serviceStateReceiver = new BroadcastReceiver() {
@@ -85,9 +84,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        requestWindowFeature(Window.FEATURE_NO_TITLE);
-        applyApprovedFullScreenDesign();
         setContentView(R.layout.activity_main);
+        String previousDebugCrash = DebugCrashStore.read(this);
+        debugRecoveryMode = previousDebugCrash != null && !previousDebugCrash.trim().isEmpty();
+        applyApprovedFullScreenDesignSafely();
         if (savedInstanceState != null) {
             pendingStartAfterNotificationSettings = savedInstanceState.getBoolean(STATE_PENDING_NOTIFICATION_SETTINGS, false);
         }
@@ -129,20 +129,34 @@ public class MainActivity extends Activity {
         if (enableCallControlsButton != null) enableCallControlsButton.setOnClickListener(v -> showCallPermissionsDisclosure());
         if (privacyPolicy != null) privacyPolicy.setOnClickListener(v -> showPrivacyPolicy());
 
-        syncUiWithService();
-        refreshContactList();
-        updateCallControlsButton();
-        if (Build.VERSION.SDK_INT >= 33) registerBackNavigationCallback();
+        runStartupStep("service state", this::syncUiWithService);
+        runStartupStep("contacts", this::refreshContactList);
+        runStartupStep("call controls", this::updateCallControlsButton);
+        if (debugRecoveryMode) {
+            final String crashReport = previousDebugCrash;
+            uiHandler.post(() -> showDebugCrashReport(crashReport));
+        }
+    }
+
+    private void applyApprovedFullScreenDesignSafely() {
+        try {
+            applyApprovedFullScreenDesign();
+        } catch (RuntimeException | LinkageError e) {
+            // Full-screen chrome is cosmetic. A vendor-specific Window/Insets failure
+            // must never prevent the main activity from opening.
+            Log.w(TAG, "Full-screen configuration unavailable; continuing normally", e);
+        }
     }
 
     @SuppressLint("Deprecated") // Legacy immersive flags remain required on API 26-29.
     @SuppressWarnings("deprecation")
     private void applyApprovedFullScreenDesign() {
         Window window = getWindow();
-        window.setStatusBarColor(0xFF262B31);
-        window.setNavigationBarColor(0xFF262B31);
+        if (window == null) return;
+
+        // Android 15 enforces edge-to-edge for targetSdk 35+. Do not call the
+        // deprecated system-bar color APIs there; only request transient bars.
         if (Build.VERSION.SDK_INT >= 30) {
-            window.setDecorFitsSystemWindows(false);
             WindowInsetsController controller = window.getInsetsController();
             if (controller != null) {
                 controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
@@ -151,6 +165,9 @@ public class MainActivity extends Activity {
             }
             return;
         }
+
+        window.setStatusBarColor(0xFF262B31);
+        window.setNavigationBarColor(0xFF262B31);
         window.setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN, WindowManager.LayoutParams.FLAG_FULLSCREEN);
         window.getDecorView().setSystemUiVisibility(
                 View.SYSTEM_UI_FLAG_FULLSCREEN
@@ -161,19 +178,31 @@ public class MainActivity extends Activity {
                         | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
     }
 
+    private void runStartupStep(String name, Runnable step) {
+        try {
+            step.run();
+        } catch (RuntimeException | LinkageError e) {
+            // Non-critical platform integrations must fail closed without taking
+            // down the launcher activity on vendor Android builds.
+            Log.e(TAG, "Startup step failed: " + name, e);
+        }
+    }
+
     @Override
     @SuppressLint("UnspecifiedRegisterReceiverFlag") // API 26-32 branch is protected by a signature permission.
     protected void onStart() {
         super.onStart();
-        if (!serviceStateReceiverRegistered) {
-            IntentFilter filter = new IntentFilter(RidingForegroundService.ACTION_STATE_CHANGED);
+        if (!debugRecoveryMode) registerServiceStateReceiverSafely();
+        runStartupStep("service state resume", this::syncUiWithService);
+    }
+
+    @SuppressLint("UnspecifiedRegisterReceiverFlag")
+    private void registerServiceStateReceiverSafely() {
+        if (serviceStateReceiverRegistered) return;
+        IntentFilter filter = new IntentFilter(RidingForegroundService.ACTION_STATE_CHANGED);
+        try {
             if (Build.VERSION.SDK_INT >= 33) {
-                registerReceiver(
-                        serviceStateReceiver,
-                        filter,
-                        RidingForegroundService.INTERNAL_STATE_PERMISSION,
-                        null,
-                        Context.RECEIVER_NOT_EXPORTED);
+                registerReceiver(serviceStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
             } else {
                 registerReceiver(
                         serviceStateReceiver,
@@ -182,18 +211,24 @@ public class MainActivity extends Activity {
                         null);
             }
             serviceStateReceiverRegistered = true;
+        } catch (RuntimeException | LinkageError e) {
+            // UI state can still be synchronized directly; a dynamic receiver
+            // registration failure is not fatal to the application.
+            serviceStateReceiverRegistered = false;
+            Log.e(TAG, "Could not register internal state receiver", e);
         }
-        syncUiWithService();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        applyApprovedFullScreenDesign();
-        syncUiWithService();
-        refreshContactList();
-        updateCallControlsButton();
-        if (RidingForegroundService.isRiding()) refreshRunningCallControls();
+        applyApprovedFullScreenDesignSafely();
+        runStartupStep("service state refresh", this::syncUiWithService);
+        runStartupStep("contacts refresh", this::refreshContactList);
+        runStartupStep("call controls refresh", this::updateCallControlsButton);
+        if (RidingForegroundService.isRiding()) {
+            runStartupStep("running call controls", this::refreshRunningCallControls);
+        }
         if (pendingStartAfterNotificationSettings) {
             pendingStartAfterNotificationSettings = false;
             if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
@@ -214,8 +249,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onStop() {
         if (serviceStateReceiverRegistered) {
-            unregisterReceiver(serviceStateReceiver);
-            serviceStateReceiverRegistered = false;
+            try {
+                unregisterReceiver(serviceStateReceiver);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Internal state receiver was already unavailable", e);
+            } finally {
+                serviceStateReceiverRegistered = false;
+            }
         }
         super.onStop();
     }
@@ -234,6 +274,35 @@ public class MainActivity extends Activity {
         continueStartFlow();
     }
 
+
+    private void showDebugCrashReport(String report) {
+        if (!DebugCrashStore.isDebuggable(this) || report == null || isFinishing()) return;
+        String visibleReport = report.length() > 12000 ? report.substring(0, 12000) : report;
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.debug_crash_title)
+                .setMessage(visibleReport)
+                .setPositiveButton(R.string.copy_report, null)
+                .setNeutralButton(R.string.retry_normal_startup, null)
+                .setNegativeButton(R.string.close, null)
+                .create();
+        dialog.setOnShowListener(ignored -> {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+                ClipboardManager clipboard =
+                        (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (clipboard != null) {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("RidingMode crash report", report));
+                    Toast.makeText(this, R.string.report_copied, Toast.LENGTH_SHORT).show();
+                }
+            });
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+                DebugCrashStore.clear(this);
+                debugRecoveryMode = false;
+                dialog.dismiss();
+                recreate();
+            });
+        });
+        dialog.show();
+    }
 
     private void showPrivacyPolicy() {
         String message = getString(
@@ -882,31 +951,12 @@ public class MainActivity extends Activity {
         return false;
     }
 
-    @RequiresApi(33)
-    private void registerBackNavigationCallback() {
-        if (backInvokedCallback != null) return;
-        OnBackInvokedCallback callback = () -> {
-            if (!closeOpenDrawer()) finish();
-        };
-        getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
-                OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
-        backInvokedCallback = callback;
-    }
-
-    @RequiresApi(33)
-    private void unregisterBackNavigationCallback() {
-        if (backInvokedCallback == null) return;
-        getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(
-                (OnBackInvokedCallback) backInvokedCallback);
-        backInvokedCallback = null;
-    }
-
     @Override
     @SuppressLint({"Deprecated", "GestureBackNavigation"})
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        // API 26-32 still dispatch through Activity.onBackPressed(). API 33+
-        // is handled by the registered OnBackInvokedCallback above.
+        // Predictive-back is intentionally opted out for this single-activity
+        // full-screen UI; the framework dispatches back through this method.
         if (closeOpenDrawer()) return;
         super.onBackPressed();
     }
@@ -918,7 +968,6 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (Build.VERSION.SDK_INT >= 33) unregisterBackNavigationCallback();
         cancelServiceTransitionTimeout();
         if (engineStopRunnable != null) {
             uiHandler.removeCallbacks(engineStopRunnable);

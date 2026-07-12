@@ -1,4 +1,4 @@
-# Ride mode V34 Play Console submission
+# Ride mode V35 Play Console submission
 
 Ride mode is a user-started foreground riding assistant. While active, it uses the microphone for explicit voice commands, announces eligible notifications through the configured text-to-speech provider, controls media, and can place or manage calls only after the user separately grants contextual call permissions.
 

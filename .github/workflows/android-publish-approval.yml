@@ -187,13 +187,13 @@ jobs:
               "upload_certificate_sha256", "built_at_utc"
           }
           if set(values) != required:
-              raise SystemExit("Signed release metadata keys do not match the V34 contract")
+              raise SystemExit("Signed release metadata keys do not match the V35 contract")
           if values["schema_version"] != "3":
               raise SystemExit("Unsupported signed release metadata schema")
           if values["package_name"] != "com.ridingmode.app":
               raise SystemExit("Unexpected application package in signed release metadata")
-          if values["version_code"] != "34" or values["version_name"] != "1.0.34":
-              raise SystemExit("Signed release metadata version does not match V34")
+          if values["version_code"] != "35" or values["version_name"] != "1.0.35":
+              raise SystemExit("Signed release metadata version does not match V35")
           if not commit_re.fullmatch(values["git_commit"]):
               raise SystemExit("Invalid Git commit in signed release metadata")
           for field in ("signed_aab_sha256", "mapping_sha256", "upload_certificate_sha256"):
@@ -236,13 +236,13 @@ jobs:
           python3 scripts/validate_release_evidence.py \
             --report "$DEVICE_REPORT" \
             --expected-version-code 34 \
-            --expected-version-name 1.0.34 \
+            --expected-version-name 1.0.35 \
             --expected-git-commit "$RELEASE_COMMIT" \
             --expected-artifact-sha256 "$AAB_SHA"
           python3 scripts/validate_play_release_evidence.py \
             --report "$PLAY_EVIDENCE" \
             --expected-version-code 34 \
-            --expected-version-name 1.0.34 \
+            --expected-version-name 1.0.35 \
             --expected-git-commit "$RELEASE_COMMIT" \
             --expected-aab-sha256 "$AAB_SHA" \
             --expected-prelaunch-sha256 "$PRELAUNCH_SHA" \
@@ -254,8 +254,8 @@ jobs:
           {
             echo "status=APPROVED_FOR_PUBLIC_PUBLISH"
             echo "release_git_commit=$RELEASE_COMMIT"
-            echo "version_code=34"
-            echo "version_name=1.0.34"
+            echo "version_code=35"
+            echo "version_name=1.0.35"
             echo "approved_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "signed_release_attestation_url=$SIGNED_RELEASE_ATTESTATION_URL"
             echo "signed_release_attestation_sha256=$ATTESTATION_SHA"
@@ -273,7 +273,7 @@ jobs:
       - name: Upload publish approval
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: RidingMode-V34-public-publish-approval
+          name: RidingMode-V35-public-publish-approval
           path: publish-approval/
           if-no-files-found: error
           retention-days: 365

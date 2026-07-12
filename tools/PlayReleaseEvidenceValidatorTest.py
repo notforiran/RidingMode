@@ -24,12 +24,12 @@ def valid() -> dict:
     return {
         "schemaVersion": 1,
         "completedAtUtc": "2026-07-12T11:00:00Z",
-        "app": {"packageName": "com.ridingmode.app", "versionCode": 34,
-                "versionName": "1.0.34", "gitCommit": COMMIT,
+        "app": {"packageName": "com.ridingmode.app", "versionCode": 35,
+                "versionName": "1.0.35", "gitCommit": COMMIT,
                 "signedAabSha256": AAB},
         "prelaunchReport": {"sha256": PRELAUNCH, "status": "passed",
                             "blockingIssues": 0, "crashCount": 0, "anrCount": 0},
-        "internalTesting": {"status": "available", "versionCode": 34},
+        "internalTesting": {"status": "available", "versionCode": 35},
         "dataSafety": {"status": "completed"},
         "microphoneForegroundService": {
             "status": "accepted",
@@ -42,8 +42,8 @@ def valid() -> dict:
 
 
 def check(report: dict) -> None:
-    validate_play_report(report, expected_version_code=34,
-        expected_version_name="1.0.34", expected_git_commit=COMMIT,
+    validate_play_report(report, expected_version_code=35,
+        expected_version_name="1.0.35", expected_git_commit=COMMIT,
         expected_aab_sha256=AAB, expected_prelaunch_sha256=PRELAUNCH,
         expected_upload_certificate_sha256=UPLOAD,
         expected_privacy_policy_url=PRIVACY, expected_legal_name=LEGAL,
@@ -64,7 +64,7 @@ def reject(field_mutator, expected: str) -> None:
 
 def main() -> None:
     check(valid())
-    reject(lambda r: r["app"].update(versionCode=35), "app.versionCode")
+    reject(lambda r: r["app"].update(versionCode=34), "app.versionCode")
     reject(lambda r: r["prelaunchReport"].update(blockingIssues=1),
            "prelaunchReport.blockingIssues")
     reject(lambda r: r["prelaunchReport"].update(status="pending"),

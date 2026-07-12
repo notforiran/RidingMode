@@ -31,6 +31,7 @@ public final class ProductionSmokeTest extends ActivityInstrumentationTestCase2<
         String packageName = context.getPackageName();
 
         ApplicationInfo applicationInfo = packageManager.getApplicationInfo(packageName, 0);
+        assertEquals(RidingModeApplication.class.getName(), applicationInfo.className);
         assertEquals(0, applicationInfo.flags & ApplicationInfo.FLAG_ALLOW_BACKUP);
         assertEquals(PackageManager.PERMISSION_DENIED,
                 packageManager.checkPermission(Manifest.permission.INTERNET, packageName));

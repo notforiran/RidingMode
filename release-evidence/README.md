@@ -4,7 +4,7 @@ First run `android-release.yml` and obtain the signed production-candidate artif
 
 The validator rejects the report unless it:
 
-- matches versionCode 34, versionName 1.0.34 and the Git commit contained in the signed release attestation;
+- matches versionCode 35, versionName 1.0.35 and the Git commit contained in the signed release attestation;
 - identifies the exact signed AAB by SHA-256;
 - was completed within the previous 14 days;
 - contains physical devices on API 26, 29, 31, 33, 35 and 36;
@@ -19,7 +19,7 @@ Run locally using values extracted from the signed release metadata:
 python3 scripts/validate_release_evidence.py \
   --report physical-device-report.json \
   --expected-version-code 34 \
-  --expected-version-name 1.0.34 \
+  --expected-version-name 1.0.35 \
   --expected-git-commit "<signed-release-git-commit>" \
   --expected-artifact-sha256 "<signed-aab-sha256>"
 ```
@@ -57,7 +57,7 @@ After the exact candidate is available in Internal Testing and the raw Pre-launc
 python3 scripts/validate_play_release_evidence.py \
   --report play-release-evidence.json \
   --expected-version-code 34 \
-  --expected-version-name 1.0.34 \
+  --expected-version-name 1.0.35 \
   --expected-git-commit "<signed-release-git-commit>" \
   --expected-aab-sha256 "<signed-aab-sha256>" \
   --expected-prelaunch-sha256 "<raw-prelaunch-report-sha256>" \

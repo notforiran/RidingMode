@@ -31,8 +31,9 @@
     <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
 
     <application
+        android:name=".RidingModeApplication"
         android:allowBackup="false"
-        android:enableOnBackInvokedCallback="true"
+        android:enableOnBackInvokedCallback="false"
         tools:targetApi="33"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
