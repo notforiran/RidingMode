@@ -2,7 +2,7 @@ package com.ridingmode.app;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
-import android.annotation.TargetApi;
+import android.annotation.RequiresApi;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.os.Build;
@@ -262,7 +262,7 @@ final class CallStateMonitor {
         void unregister();
     }
 
-    @TargetApi(31)
+    @RequiresApi(31)
     private final class ModernCallback extends TelephonyCallback
             implements TelephonyCallback.CallStateListener {
         private final int subscriptionId;
@@ -291,6 +291,7 @@ final class CallStateMonitor {
         }
     }
 
+    @RequiresApi(31)
     private static final class ModernRegistration implements Registration {
         private final TelephonyManager manager;
         private final TelephonyCallback callback;

@@ -3,7 +3,7 @@ package com.ridingmode.app;
 import android.Manifest;
 import android.app.Activity;
 import android.annotation.SuppressLint;
-import android.annotation.TargetApi;
+import android.annotation.RequiresApi;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
@@ -132,7 +132,7 @@ public class MainActivity extends Activity {
         syncUiWithService();
         refreshContactList();
         updateCallControlsButton();
-        registerBackNavigationCallback();
+        if (Build.VERSION.SDK_INT >= 33) registerBackNavigationCallback();
     }
 
     @SuppressLint("Deprecated") // Legacy immersive flags remain required on API 26-29.
@@ -882,9 +882,9 @@ public class MainActivity extends Activity {
         return false;
     }
 
-    @TargetApi(33)
+    @RequiresApi(33)
     private void registerBackNavigationCallback() {
-        if (Build.VERSION.SDK_INT < 33 || backInvokedCallback != null) return;
+        if (backInvokedCallback != null) return;
         OnBackInvokedCallback callback = () -> {
             if (!closeOpenDrawer()) finish();
         };
@@ -893,22 +893,20 @@ public class MainActivity extends Activity {
         backInvokedCallback = callback;
     }
 
-    @TargetApi(33)
+    @RequiresApi(33)
     private void unregisterBackNavigationCallback() {
-        if (Build.VERSION.SDK_INT < 33 || backInvokedCallback == null) return;
+        if (backInvokedCallback == null) return;
         getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(
                 (OnBackInvokedCallback) backInvokedCallback);
         backInvokedCallback = null;
     }
 
     @Override
-    @SuppressLint("Deprecated") // API 26-32 use the legacy callback.
+    @SuppressLint({"Deprecated", "GestureBackNavigation"})
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        if (Build.VERSION.SDK_INT >= 33) {
-            super.onBackPressed();
-            return;
-        }
+        // API 26-32 still dispatch through Activity.onBackPressed(). API 33+
+        // is handled by the registered OnBackInvokedCallback above.
         if (closeOpenDrawer()) return;
         super.onBackPressed();
     }
@@ -920,7 +918,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        unregisterBackNavigationCallback();
+        if (Build.VERSION.SDK_INT >= 33) unregisterBackNavigationCallback();
         cancelServiceTransitionTimeout();
         if (engineStopRunnable != null) {
             uiHandler.removeCallbacks(engineStopRunnable);

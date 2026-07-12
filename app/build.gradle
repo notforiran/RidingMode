@@ -95,6 +95,9 @@ android {
         textReport true
         xmlReport true
         warningsAsErrors true
+        // AGP 8.13.2 officially defaults to Gradle 8.13. Keep the verified
+        // wrapper pinned and ignore only the non-actionable update notice.
+        disable 'NewerGradleAvailable'
     }
 }
 
