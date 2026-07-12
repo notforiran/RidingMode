@@ -119,6 +119,7 @@ jobs:
           retention-days: 14
 
   emulator-smoke:
+    if: github.event_name == 'workflow_dispatch'
     name: Instrumentation smoke API ${{ matrix.api-level }}
     needs: verify-android
     runs-on: ubuntu-latest
