@@ -109,10 +109,12 @@ class RideCoordinator(
                 .filter { TextFormatters.isMostlyLatin(it.displayName) }
                 .map { it.displayName }
             val aliasNames = settings.contactAliases.keys.toList()
+            val allTargets = latinNames + aliasNames
             val allowEndCall = settings.callVoiceCapability == CallVoiceCapability.SUPPORTED
             wakeGate.setIncludeEndCall(allowEndCall)
+            wakeGate.setKnownContactTokens(allTargets.map { GrammarBuilder.normalizeTokens(it) }.filter { it.isNotEmpty() }.toSet())
             speechEngine.setGrammar(
-                GrammarBuilder.listeningPhrases(latinNames + aliasNames, includeEndCall = allowEndCall),
+                GrammarBuilder.listeningPhrases(allTargets, includeEndCall = allowEndCall),
             )
             if (earbudsPresent) {
                 wakeGate.startListening()

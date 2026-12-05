@@ -22,7 +22,50 @@ enum class RejectReason {
 }
 
 object CommandParser {
-    const val DEFAULT_MIN_CONFIDENCE = 0.35f
+    const val DEFAULT_MIN_CONFIDENCE = 0.45f
+
+    /**
+     * Fast-path matcher for partial speech results so commands execute immediately without waiting
+     * for trailing silence in noisy environments.
+     */
+    fun parseEarlyPartial(
+        partialText: String,
+        includeEndCall: Boolean,
+        knownContactTokens: Set<String>,
+        allowWithoutWake: Boolean = false,
+    ): VoiceCommand? {
+        val cleaned = partialText.replace("[unk]", " ").trim()
+        val norm = GrammarBuilder.normalizeTokens(cleaned)
+        if (norm.isEmpty() || norm == "ride") return null
+        val body = when {
+            norm.startsWith("ride ") -> norm.removePrefix("ride ").trim()
+            allowWithoutWake -> norm
+            else -> return null
+        }
+        return when (body) {
+            "off", "power off" -> VoiceCommand.StopRide
+            "cancel" -> VoiceCommand.Cancel
+            "end call", "hang up", "disconnect" -> if (includeEndCall) VoiceCommand.EndCall else null
+            "play music", "resume", "resume music", "start music" -> VoiceCommand.Play
+            "pause music", "stop music" -> VoiceCommand.Pause
+            "next", "next track", "next song", "skip" -> VoiceCommand.Next
+            "previous", "previous track", "back" -> VoiceCommand.Previous
+            "volume up" -> VoiceCommand.VolumeUp
+            "volume down" -> VoiceCommand.VolumeDown
+            "mute" -> VoiceCommand.Mute
+            "unmute" -> VoiceCommand.Unmute
+            else -> if (body.startsWith("call ")) {
+                val target = body.removePrefix("call ").trim()
+                if (target.isNotEmpty() && knownContactTokens.contains(target)) {
+                    VoiceCommand.Call(target)
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+        }
+    }
 
     fun parseListening(
         hypothesis: SpeechHypothesis,
@@ -30,8 +73,9 @@ object CommandParser {
         allowWithoutWake: Boolean = false,
         minConfidence: Float = DEFAULT_MIN_CONFIDENCE,
     ): ParseResult {
-        val norm = GrammarBuilder.normalizeTokens(hypothesis.text)
-        if (norm.isEmpty() || (norm.contains("unk") && hypothesis.text.contains("[unk]"))) {
+        val withoutTrailingUnk = hypothesis.text.replace(Regex("(\\[unk\\]\\s*)+$"), "").trim()
+        val norm = GrammarBuilder.normalizeTokens(withoutTrailingUnk)
+        if (norm.isEmpty() || withoutTrailingUnk.contains("[unk]")) {
             return ParseResult.Rejected(RejectReason.EMPTY_OR_UNK)
         }
         if (hypothesis.avgWordConfidence < minConfidence || hypothesis.minWordConfidence < minConfidence * 0.75f) {

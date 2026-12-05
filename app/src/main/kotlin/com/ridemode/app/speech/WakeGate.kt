@@ -68,6 +68,9 @@ class WakeGate(
     @Volatile private var includeEndCall: Boolean = false
     @Volatile private var earconPlayedForUtterance: Boolean = false
     @Volatile private var samplePeakTap: Boolean = false
+    @Volatile private var knownContactTokens: Set<String> = emptySet()
+    private var lastPartialCmdId: String? = null
+    private var partialStableHits: Int = 0
 
     private val _phase = MutableStateFlow(SpeechCyclePhase.IDLE)
     val phase: StateFlow<SpeechCyclePhase> = _phase.asStateFlow()
@@ -98,6 +101,10 @@ class WakeGate(
 
     fun setSamplePeakTap(enabled: Boolean) {
         samplePeakTap = enabled
+    }
+
+    fun setKnownContactTokens(tokens: Set<String>) {
+        knownContactTokens = tokens
     }
 
     fun startListening() {
@@ -210,10 +217,22 @@ class WakeGate(
                 _phase.value = SpeechCyclePhase.HEARING
                 val speechEnd = engine.acceptWaveform(frame, read)
                 if (!speechEnd) {
-                    checkPartialWake(myEpoch)
+                    if (checkPartialEarlyDispatch(myEpoch, now())) {
+                        engine.reset()
+                        vad.reset()
+                        earconPlayedForUtterance = false
+                        lastPartialCmdId = null
+                        partialStableHits = 0
+                        cooldownUntilMs = now() + 1_200L
+                        _phase.value = SpeechCyclePhase.COOLDOWN
+                    } else {
+                        checkPartialWake(myEpoch)
+                    }
                 } else {
                     val hyp = engine.finalResult()
                     earconPlayedForUtterance = false
+                    lastPartialCmdId = null
+                    partialStableHits = 0
                     if (hyp != null) {
                         dispatchHypothesis(myEpoch, hyp, speechEndMs = now())
                     }
@@ -227,6 +246,36 @@ class WakeGate(
             try { record.stop() } catch (_: Exception) { }
             try { record.release() } catch (_: Exception) { }
         }
+    }
+
+    private fun checkPartialEarlyDispatch(myEpoch: Long, currentMs: Long): Boolean {
+        if (epoch.get() != myEpoch || activeWindow != null) return false
+        val partialText = engine.partialResult()?.text ?: return false
+        val cmd = CommandParser.parseEarlyPartial(
+            partialText = partialText,
+            includeEndCall = includeEndCall,
+            knownContactTokens = knownContactTokens,
+            allowWithoutWake = currentMs <= postWakeUntilMs,
+        )
+        if (cmd == null) {
+            lastPartialCmdId = null
+            partialStableHits = 0
+            return false
+        }
+        if (cmd.id == lastPartialCmdId) {
+            partialStableHits++
+        } else {
+            lastPartialCmdId = cmd.id
+            partialStableHits = 1
+        }
+        if (partialStableHits < 2) return false
+        if (!dupGuard.shouldAccept(cmd.id)) return false
+
+        postWakeUntilMs = 0L
+        _lastLatencyMs.value = 0L
+        diag.record(DiagEvent(currentMs, Subsystem.SPEECH, DiagCode.SPEECH_COMMAND_ACCEPTED, Outcome.OK, 0L))
+        onEvent(WakeGateEvent.CommandRecognized(cmd, 0L))
+        return true
     }
 
     private fun checkPartialWake(myEpoch: Long) {

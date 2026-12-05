@@ -7,8 +7,8 @@ import kotlin.math.sqrt
  * Lightweight RMS energy Voice Activity Detector with hangover frames to save CPU on idle listening.
  */
 class EnergyVad(
-    private val rmsThreshold: Double = 320.0,
-    private val hangoverFrames: Int = 6,
+    private val rmsThreshold: Double = 520.0,
+    private val hangoverFrames: Int = 4,
 ) {
     private var remainingHangover = 0
 

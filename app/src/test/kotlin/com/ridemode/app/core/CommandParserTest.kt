@@ -27,6 +27,22 @@ class CommandParserTest {
             allowWithoutWake = true,
         )
         assertEquals(ParseResult.Matched(VoiceCommand.Call("mom")), postWakeCall)
+
+        // Early partial dispatch works immediately on known contacts & play music, but waits on ambiguous prefix "ride stop"
+        assertEquals(
+            VoiceCommand.Play,
+            CommandParser.parseEarlyPartial("ride play music", includeEndCall = false, knownContactTokens = setOf("mom")),
+        )
+        assertEquals(
+            VoiceCommand.Call("mom"),
+            CommandParser.parseEarlyPartial("ride call mom", includeEndCall = false, knownContactTokens = setOf("mom")),
+        )
+        assertNull(
+            CommandParser.parseEarlyPartial("ride stop", includeEndCall = false, knownContactTokens = emptySet()),
+        )
+        assertNull(
+            CommandParser.parseEarlyPartial("ride call", includeEndCall = false, knownContactTokens = setOf("mom")),
+        )
     }
 
     @Test
