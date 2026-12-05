@@ -22,7 +22,7 @@ enum class RejectReason {
 }
 
 object CommandParser {
-    const val DEFAULT_MIN_CONFIDENCE = 0.45f
+    const val DEFAULT_MIN_CONFIDENCE = 0.35f
 
     /**
      * Fast-path matcher for partial speech results so commands execute immediately without waiting

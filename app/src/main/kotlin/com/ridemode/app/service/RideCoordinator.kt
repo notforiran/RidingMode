@@ -36,6 +36,7 @@ import com.ridemode.app.state.RideEvent
 import com.ridemode.app.state.RideState
 import com.ridemode.app.state.StopReason
 import com.ridemode.app.state.WindowKind
+import com.ridemode.app.state.isRunning
 import com.ridemode.app.tts.Speaker
 import com.ridemode.app.tts.SpeechPriority
 import kotlinx.coroutines.CoroutineScope
@@ -104,6 +105,18 @@ class RideCoordinator(
 
         btMonitor.applyInputRouting(earbudsPresent && settings.inputSource == InputSource.EARBUD_MIC)
 
+        // Start the motorcycle rev IMMEDIATELY at ENGINE START while loading contacts & Vosk in parallel!
+        if (earbudsPresent) {
+            wakeGate.setTtsSpeaking(true)
+            onPlayEngineStartRev()
+            scope.launch {
+                delay(1_100L)
+                if (controller.state.value.isRunning) {
+                    speakWithCooldown("Hello Amin", SpeechPriority.COMMAND_REPLY)
+                }
+            }
+        }
+
         // Build closed grammar off main thread
         scope.launch(Dispatchers.IO) {
             contactsCache = contactIndex.loadContacts()
@@ -123,12 +136,6 @@ class RideCoordinator(
                 activeListening = true
             }
             controller.dispatch(RideEvent.Started(earbudsPresent))
-            if (earbudsPresent) {
-                wakeGate.setTtsSpeaking(true)
-                onPlayEngineStartRev()
-                delay(1_100L)
-                speakWithCooldown("Hello Amin", SpeechPriority.COMMAND_REPLY)
-            }
         }
 
         phoneMonitor.start { signal -> handleCallSignal(signal) }
@@ -145,7 +152,6 @@ class RideCoordinator(
         phoneMonitor.stop()
         btMonitor.stop()
         speaker.stopAll()
-        speaker.release()
         controller.dispatch(RideEvent.ShutdownComplete)
     }
 

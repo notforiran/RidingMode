@@ -10,12 +10,12 @@ import kotlin.math.sqrt
  * both [rmsThreshold] and `noiseFloor * snrMultiplier`, filtering out distant crowd noise.
  */
 class EnergyVad(
-    private val rmsThreshold: Double = 420.0,
-    private val hangoverFrames: Int = 4,
-    private val snrMultiplier: Double = 2.3,
+    private val rmsThreshold: Double = 140.0,
+    private val hangoverFrames: Int = 6,
+    private val snrMultiplier: Double = 1.65,
 ) {
     private var remainingHangover = 0
-    private var noiseFloorRms = 200.0
+    private var noiseFloorRms = 75.0
     private var consecutiveSpeechFrames = 0
 
     fun isSpeech(pcm: ShortArray, length: Int = pcm.size): Boolean {
@@ -30,18 +30,18 @@ class EnergyVad(
 
         return if (rms >= dynamicThreshold) {
             consecutiveSpeechFrames++
-            // If "speech" lasts > 35 frames (3.5s) continuously, adapt noise floor slowly in case
+            // If "speech" lasts > 40 frames (4s) continuously, adapt noise floor slowly in case
             // ambient environment jumped suddenly (e.g. entering loud traffic).
-            if (consecutiveSpeechFrames > 35) {
-                noiseFloorRms = (noiseFloorRms * 0.95 + rms * 0.05).coerceIn(120.0, 2200.0)
+            if (consecutiveSpeechFrames > 40) {
+                noiseFloorRms = (noiseFloorRms * 0.95 + rms * 0.05).coerceIn(40.0, 1200.0)
             }
             remainingHangover = hangoverFrames
             true
         } else {
             consecutiveSpeechFrames = 0
             // Update ambient noise floor estimate during non-speech frames.
-            val alpha = if (rms > noiseFloorRms) 0.06 else 0.14
-            noiseFloorRms = (noiseFloorRms * (1.0 - alpha) + rms * alpha).coerceIn(120.0, 2200.0)
+            val alpha = if (rms > noiseFloorRms) 0.05 else 0.15
+            noiseFloorRms = (noiseFloorRms * (1.0 - alpha) + rms * alpha).coerceIn(40.0, 1200.0)
 
             if (remainingHangover > 0) {
                 remainingHangover--
@@ -66,6 +66,6 @@ class EnergyVad(
     fun reset() {
         remainingHangover = 0
         consecutiveSpeechFrames = 0
-        noiseFloorRms = 200.0
+        noiseFloorRms = 75.0
     }
 }

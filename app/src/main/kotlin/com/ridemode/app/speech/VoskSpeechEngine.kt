@@ -32,18 +32,23 @@ class VoskSpeechEngine(
     override val isReady: Boolean
         get() = synchronized(lock) { model != null && recognizer != null }
 
+    fun unpackIfNeeded(): File {
+        val targetDir = File(context.filesDir, assetModelDir)
+        val marker = File(targetDir, ".unpacked_ok")
+        if (!marker.exists()) {
+            targetDir.deleteRecursively()
+            copyAssetDir(assetModelDir, targetDir)
+            marker.writeText("ok")
+        }
+        return targetDir
+    }
+
     override fun initialize(): Boolean {
         synchronized(lock) {
             if (model != null) return true
         }
         return try {
-            val targetDir = File(context.filesDir, assetModelDir)
-            val marker = File(targetDir, ".unpacked_ok")
-            if (!marker.exists()) {
-                targetDir.deleteRecursively()
-                copyAssetDir(assetModelDir, targetDir)
-                marker.writeText("ok")
-            }
+            val targetDir = unpackIfNeeded()
             val loadedModel = Model(targetDir.absolutePath)
             val rec = Recognizer(loadedModel, 16_000f, currentGrammarJson).apply {
                 setWords(true)

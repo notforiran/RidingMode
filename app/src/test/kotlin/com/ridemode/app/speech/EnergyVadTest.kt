@@ -11,31 +11,31 @@ class EnergyVadTest {
 
     @Test
     fun `vad detects speech above threshold and applies hangover`() {
-        val vad = EnergyVad(rmsThreshold = 420.0, hangoverFrames = 2, snrMultiplier = 2.0)
+        val vad = EnergyVad(rmsThreshold = 140.0, hangoverFrames = 2, snrMultiplier = 1.65)
         val silence = ShortArray(100) { 10 }
-        val speech = ShortArray(100) { 1200 }
+        val speech = ShortArray(100) { 400 }
 
         assertFalse(vad.isSpeech(silence))
         assertTrue(vad.isSpeech(speech))
         assertTrue(vad.isSpeech(silence)) // hangover 1
         assertTrue(vad.isSpeech(silence)) // hangover 2
         assertFalse(vad.isSpeech(silence)) // expired
-        assertEquals(1200, vad.peakAmplitude(speech))
+        assertEquals(400, vad.peakAmplitude(speech))
     }
 
     @Test
     fun `adaptive noise floor ignores steady crowd chatter while accepting close-mic speech`() {
-        val vad = EnergyVad(rmsThreshold = 420.0, hangoverFrames = 1, snrMultiplier = 2.2)
-        // Simulate steady 700-RMS ambient chatter over several frames.
-        val chatter = ShortArray(1600) { 700 }
+        val vad = EnergyVad(rmsThreshold = 140.0, hangoverFrames = 1, snrMultiplier = 1.65)
+        // Simulate steady 450-RMS ambient chatter over several frames.
+        val chatter = ShortArray(1600) { 450 }
         repeat(45) { vad.isSpeech(chatter) }
-        vad.isSpeech(ShortArray(1600) { 650 }) // settles non-speech
+        vad.isSpeech(ShortArray(1600) { 420 }) // settles non-speech
 
-        // Distant chatter at ~700 RMS should now be ignored because noise floor adapted upward.
+        // Distant chatter at ~450 RMS should now be ignored because noise floor adapted upward.
         assertFalse(vad.isSpeech(chatter))
 
-        // Close-mic voice at 2500 RMS (> noiseFloor * 2.2) should still trigger immediately.
-        val closeVoice = ShortArray(1600) { 2500 }
+        // Close-mic voice at 1500 RMS (> noiseFloor * 1.65) should still trigger immediately.
+        val closeVoice = ShortArray(1600) { 1500 }
         assertTrue(vad.isSpeech(closeVoice))
     }
 
@@ -52,6 +52,6 @@ class EnergyVadTest {
         val vad = EnergyVad()
         val lowPeak = vad.peakAmplitude(lowFreq.copyOfRange(400, 1600))
         val highPeak = vad.peakAmplitude(highFreq.copyOfRange(400, 1600))
-        assertTrue("Expected 1000 Hz ($highPeak) >> 60 Hz ($lowPeak)", highPeak > lowPeak * 3)
+        assertTrue("Expected 1000 Hz ($highPeak) >> 60 Hz ($lowPeak)", highPeak > lowPeak * 2)
     }
 }

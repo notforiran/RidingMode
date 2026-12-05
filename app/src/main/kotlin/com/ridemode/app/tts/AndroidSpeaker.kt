@@ -216,7 +216,9 @@ class AndroidSpeaker(
         }
 
         focus.requestDuckingFocus {
-            stopAll()
+            if (next.priority != SpeechPriority.INCOMING_CALL) {
+                stopAll()
+            }
         }
         _isSpeaking.value = true
         val params = Bundle()

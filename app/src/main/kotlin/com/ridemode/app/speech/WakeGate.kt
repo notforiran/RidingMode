@@ -5,8 +5,6 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
-import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import com.ridemode.app.audio.EarconPlayer
 import com.ridemode.app.core.CommandParser
@@ -200,12 +198,6 @@ class WakeGate(
         val ns = if (NoiseSuppressor.isAvailable()) {
             try { NoiseSuppressor.create(record.audioSessionId)?.apply { enabled = true } } catch (_: Exception) { null }
         } else null
-        val aec = if (AcousticEchoCanceler.isAvailable()) {
-            try { AcousticEchoCanceler.create(record.audioSessionId)?.apply { enabled = true } } catch (_: Exception) { null }
-        } else null
-        val agc = if (AutomaticGainControl.isAvailable()) {
-            try { AutomaticGainControl.create(record.audioSessionId)?.apply { enabled = true } } catch (_: Exception) { null }
-        } else null
 
         val frame = ShortArray(1600) // 100 ms chunks at 16 kHz
         return try {
@@ -264,8 +256,6 @@ class WakeGate(
             false
         } finally {
             try { ns?.release() } catch (_: Exception) { }
-            try { aec?.release() } catch (_: Exception) { }
-            try { agc?.release() } catch (_: Exception) { }
             highPass.reset()
             try { record.stop() } catch (_: Exception) { }
             try { record.release() } catch (_: Exception) { }

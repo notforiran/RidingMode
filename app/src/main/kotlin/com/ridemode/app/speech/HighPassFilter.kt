@@ -1,10 +1,10 @@
 package com.ridemode.app.speech
 
 /**
- * Lightweight 1st-order IIR high-pass filter (~180 Hz cutoff at 16 kHz) that removes wind,
- * traffic, and engine rumble before VAD and speech recognition with zero per-frame allocations.
+ * Lightweight 1st-order IIR high-pass filter (~100 Hz cutoff at 16 kHz) that removes sub-100 Hz
+ * wind/engine rumble while preserving voice fundamentals (110+ Hz).
  */
-class HighPassFilter(private val alpha: Float = 0.91f) {
+class HighPassFilter(private val alpha: Float = 0.96f) {
     private var prevX = 0f
     private var prevY = 0f
 

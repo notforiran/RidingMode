@@ -41,6 +41,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 import java.io.File
 
 /** Logcat sink: enumerated names only, same content as Diagnostics. */
@@ -189,6 +190,12 @@ class RideApp : Application() {
             coordinator = coordinator,
             notificationBridge = notificationBridge,
         )
+        // Pre-warm TTS and unpack Vosk model assets in background (no mic/service active)
+        // so ENGINE START plays the rev and "Hello Amin" within ~2 seconds.
+        speaker.initialize()
+        appScope.launch(Dispatchers.IO) {
+            runCatching { speechEngine.unpackIfNeeded() }
+        }
         sink.record(DiagEvent(System.currentTimeMillis(), Subsystem.APP, DiagCode.APP_CREATED))
     }
 }
