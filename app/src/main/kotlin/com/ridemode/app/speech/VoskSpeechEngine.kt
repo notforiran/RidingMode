@@ -87,7 +87,7 @@ class VoskSpeechEngine(
     }
 
     override fun finalResult(): SpeechHypothesis? {
-        val json = synchronized(lock) { recognizer?.finalResult } ?: return null
+        val json = synchronized(lock) { recognizer?.result } ?: return null
         return VoskResultParser.parseFinal(json)
     }
 

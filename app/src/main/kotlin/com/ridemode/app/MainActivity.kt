@@ -6,6 +6,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -15,7 +16,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.ridemode.app.diagnostics.DiagCode
 import com.ridemode.app.diagnostics.DiagEvent
 import com.ridemode.app.diagnostics.Subsystem
@@ -71,14 +71,16 @@ class MainActivity : ComponentActivity() {
                 }
 
                 // Refresh permissions whenever returning from Android system Settings.
-                val lifecycleOwner = LocalLifecycleOwner.current
-                LaunchedEffect(lifecycleOwner) {
+                DisposableEffect(this@MainActivity) {
                     val observer = LifecycleEventObserver { _, event ->
                         if (event == Lifecycle.Event.ON_RESUME) {
                             perms = PermissionChecker.check(this@MainActivity, graph.listenerComponent)
                         }
                     }
-                    lifecycleOwner.lifecycle.addObserver(observer)
+                    this@MainActivity.lifecycle.addObserver(observer)
+                    onDispose {
+                        this@MainActivity.lifecycle.removeObserver(observer)
+                    }
                 }
 
                 when (screen) {
