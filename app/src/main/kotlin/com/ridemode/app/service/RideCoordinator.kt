@@ -61,6 +61,7 @@ class RideCoordinator(
     private val mediaControl: MediaControl,
     private val settingsFlow: StateFlow<RideSettings>,
     private val permissionProvider: () -> PermissionStatus,
+    private val onPlayEngineStartRev: () -> Unit = {},
     private val diag: DiagSink,
     private val scope: CoroutineScope,
     private val now: () -> Long = System::currentTimeMillis,
@@ -121,6 +122,12 @@ class RideCoordinator(
                 activeListening = true
             }
             controller.dispatch(RideEvent.Started(earbudsPresent))
+            if (earbudsPresent) {
+                wakeGate.setTtsSpeaking(true)
+                onPlayEngineStartRev()
+                delay(1_100L)
+                speakWithCooldown("Hello Amin", SpeechPriority.COMMAND_REPLY)
+            }
         }
 
         phoneMonitor.start { signal -> handleCallSignal(signal) }

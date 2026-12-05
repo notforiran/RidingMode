@@ -153,6 +153,7 @@ class RideApp : Application() {
             mediaControl = mediaControl,
             settingsFlow = settingsFlow,
             permissionProvider = { PermissionChecker.check(this, listenerComponent) },
+            onPlayEngineStartRev = { earcon.playEngineStartRev() },
             diag = sink,
             scope = appScope,
         )

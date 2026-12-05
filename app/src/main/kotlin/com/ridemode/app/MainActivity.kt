@@ -86,6 +86,7 @@ class MainActivity : ComponentActivity() {
                 when (screen) {
                     Screen.MAIN -> MainScreen(
                         state = rideState,
+                        route = route,
                         permissions = perms,
                         callVoiceCapability = settings.callVoiceCapability,
                         onEngineToggle = {

@@ -9,18 +9,29 @@ import com.ridemode.app.diagnostics.DiagSink
 import com.ridemode.app.diagnostics.Subsystem
 import kotlin.math.PI
 import kotlin.math.sin
+import kotlin.math.tanh
 
 /**
- * Short, non-intrusive wake-word confirmation chime (~80 ms) played directly via AudioTrack
- * so it never waits behind queued TTS notifications.
+ * Synthesizes short offline audio cues (wake-word chime and Engine Start motorcycle throttle rev)
+ * directly via AudioTrack so no external audio assets are required.
  */
 class EarconPlayer(
     private val diag: DiagSink,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
-    private val pcm: ShortArray = synthesizeChime()
+    private val wakePcm: ShortArray = synthesizeChime()
+    private val revPcm: ShortArray = synthesizeMotorcycleRev()
 
     fun playWakeChime() {
+        playPcm(wakePcm, recordDiag = true)
+    }
+
+    /** Plays a ~1.0s motorcycle throttle rev sound on ENGINE START. */
+    fun playEngineStartRev() {
+        playPcm(revPcm, recordDiag = false)
+    }
+
+    private fun playPcm(pcm: ShortArray, recordDiag: Boolean) {
         try {
             val sampleRate = 16_000
             val attrs = AudioAttributes.Builder()
@@ -40,11 +51,13 @@ class EarconPlayer(
                 .build()
             track.write(pcm, 0, pcm.size)
             track.play()
-            diag.record(DiagEvent(now(), Subsystem.AUDIO, DiagCode.EARCON_PLAYED))
-            // Release after playback completes (~100 ms) on a light background thread.
+            if (recordDiag) {
+                diag.record(DiagEvent(now(), Subsystem.AUDIO, DiagCode.EARCON_PLAYED))
+            }
+            val durationMs = (pcm.size * 1000L / sampleRate) + 80L
             Thread {
                 try {
-                    Thread.sleep(140)
+                    Thread.sleep(durationMs)
                     track.stop()
                 } catch (_: Exception) {
                 } finally {
@@ -52,7 +65,7 @@ class EarconPlayer(
                 }
             }.start()
         } catch (_: Exception) {
-            // Earcon failure is non-fatal.
+            // Audio cue failure is non-fatal.
         }
     }
 
@@ -70,6 +83,41 @@ class EarconPlayer(
             }
             val s = sin(2.0 * PI * freq * i / sampleRate) * env * 0.25 * Short.MAX_VALUE
             out[i] = s.toInt().toShort()
+        }
+        return out
+    }
+
+    /**
+     * Synthesizes a twin-cylinder motorcycle rev: idle rumble -> sharp throttle blip -> settle.
+     */
+    private fun synthesizeMotorcycleRev(): ShortArray {
+        val sampleRate = 16_000
+        val totalSamples = (sampleRate * 1.05).toInt()
+        val out = ShortArray(totalSamples)
+        var phase = 0.0
+        for (i in 0 until totalSamples) {
+            val t = i.toDouble() / totalSamples
+            // Frequency curve: 58 Hz idle -> rev up to 195 Hz -> drop back to 82 Hz
+            val freq = when {
+                t < 0.15 -> 58.0 + (t / 0.15) * 20.0
+                t < 0.55 -> 78.0 + ((t - 0.15) / 0.40) * 117.0
+                else -> 195.0 - ((t - 0.55) / 0.45) * 113.0
+            }
+            phase += 2.0 * PI * freq / sampleRate
+            // Rich exhaust harmonics + soft saturation
+            val raw = sin(phase) * 0.65 +
+                sin(phase * 2.0) * 0.42 +
+                sin(phase * 3.0) * 0.25 +
+                sin(phase * 0.5) * 0.30
+            val exhaust = tanh(raw * 1.6)
+            val env = when {
+                t < 0.06 -> t / 0.06
+                t > 0.78 -> (1.0 - t) / 0.22
+                else -> 1.0
+            }
+            out[i] = (exhaust * env * 0.48 * Short.MAX_VALUE).toInt()
+                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                .toShort()
         }
         return out
     }

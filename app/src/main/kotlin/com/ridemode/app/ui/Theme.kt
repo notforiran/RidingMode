@@ -10,20 +10,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 object RideColors {
-    val Background = Color(0xFF0E1116)
-    val Surface = Color(0xFF171C24)
-    val SurfaceVariant = Color(0xFF212834)
+    val Background = Color(0xFF07090F)
+    val Surface = Color(0xFF0F141E)
+    val SurfaceVariant = Color(0xFF182030)
+    val BorderGlow = Color(0xFF1E293B)
     val TextPrimary = Color(0xFFF8FAFC)
     val TextSecondary = Color(0xFF94A3B8)
-    val GreenStart = Color(0xFF22C55E)
-    val RedStop = Color(0xFFEF4444)
-    val AmberWait = Color(0xFFF59E0B)
-    val BlueAccent = Color(0xFF38BDF8)
+    val GreenStart = Color(0xFF00F5A0)
+    val RedStop = Color(0xFFFF3B5C)
+    val AmberWait = Color(0xFFFFB020)
+    val BlueAccent = Color(0xFF00E5FF)
 }
 
 private val RideDarkColorScheme = darkColorScheme(
-    primary = RideColors.GreenStart,
-    secondary = RideColors.BlueAccent,
+    primary = RideColors.BlueAccent,
+    secondary = RideColors.GreenStart,
     error = RideColors.RedStop,
     background = RideColors.Background,
     surface = RideColors.Surface,
