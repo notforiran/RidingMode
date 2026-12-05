@@ -1,7 +1,7 @@
 # Exact versions only (no ranges). Each entry has a reason in docs/adr/ADR-009-foundation.md.
 [versions]
 agp = "9.1.1"
-kotlin = "2.2.10"
+kotlin = "2.2.21"
 coroutines = "1.10.2"
 composeBom = "2026.11.01"
 activityCompose = "1.13.0"
