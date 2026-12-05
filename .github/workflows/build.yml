@@ -14,8 +14,8 @@ jobs:
       KS_B64: ${{ secrets.RIDE_KEYSTORE_BASE64 }}
       MODEL_URL: "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
       MODEL_NAME: "vosk-model-small-en-us-0.15"
-      # Pin after comparing the first CI output against https://alphacephei.com/vosk/models (ADR-002).
-      MODEL_SHA256: ""
+      # Pinned from alphacephei.com/vosk/models CI download (ADR-002).
+      MODEL_SHA256: "30f26242c4eb449f948e42cb302dd7a686cb29a3423a8367f99ff41780942498"
     steps:
       - uses: actions/checkout@v4
 
@@ -72,7 +72,9 @@ jobs:
           echo "::warning::No keystore secret set. APK is signed with the DEBUG key. Updating over a differently signed install will fail."
 
       - name: Unit tests, lint, release APK
-        run: ./gradlew --no-daemon testDebugUnitTest lintRelease assembleRelease
+        run: |
+          chmod +x gradlew scripts/check_no_internet.sh
+          ./gradlew --no-daemon testDebugUnitTest lintRelease assembleRelease
 
       - name: No-network check
         run: scripts/check_no_internet.sh
