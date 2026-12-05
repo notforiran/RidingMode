@@ -11,9 +11,13 @@ import com.ridemode.app.diagnostics.DiagEvent
 import com.ridemode.app.diagnostics.DiagSink
 import com.ridemode.app.diagnostics.Outcome
 import com.ridemode.app.diagnostics.Subsystem
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.UUID
 
@@ -25,6 +29,7 @@ class AndroidSpeaker(
     private val context: Context,
     private val focus: AudioFocusController,
     private val diag: DiagSink,
+    private val scope: CoroutineScope? = null,
     private val onCooldownNeeded: (Long) -> Unit = {},
     private val now: () -> Long = System::currentTimeMillis,
 ) : Speaker {
@@ -40,6 +45,7 @@ class AndroidSpeaker(
     private val queue = ArrayDeque<QueuedUtterance>()
     private var tts: TextToSpeech? = null
     private var current: QueuedUtterance? = null
+    private var watchdogJob: Job? = null
     private var mutedForCall = false
     private var earbudsConnected = false
 
@@ -69,6 +75,7 @@ class AndroidSpeaker(
         if (status != TextToSpeech.SUCCESS) {
             _health.value = TtsHealth.UNAVAILABLE
             diag.record(DiagEvent(now(), Subsystem.TTS, DiagCode.TTS_INIT_FAILED, Outcome.ERROR))
+            stopAll()
             return
         }
         var langRes = engine.setLanguage(Locale.UK)
@@ -78,6 +85,7 @@ class AndroidSpeaker(
         if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
             _health.value = TtsHealth.UNAVAILABLE
             diag.record(DiagEvent(now(), Subsystem.TTS, DiagCode.TTS_INIT_FAILED, Outcome.ERROR))
+            stopAll()
             return
         }
         // Pick the highest-quality offline British English voice available on the device.
@@ -221,6 +229,12 @@ class AndroidSpeaker(
             }
         }
         _isSpeaking.value = true
+        watchdogJob?.cancel()
+        watchdogJob = scope?.launch {
+            val maxWaitMs = maxOf(5_000L, next.text.length * 120L + 3_000L)
+            delay(maxWaitMs)
+            handleUtteranceFinished(next.id, Outcome.ERROR)
+        }
         val params = Bundle()
         val res = try {
             engine.speak(next.text, TextToSpeech.QUEUE_FLUSH, params, next.id)
@@ -240,6 +254,8 @@ class AndroidSpeaker(
             if (active != null && (utteranceId == null || active.id == utteranceId)) {
                 finished = active
                 current = null
+                watchdogJob?.cancel()
+                watchdogJob = null
             } else {
                 finished = null
             }

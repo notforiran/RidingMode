@@ -24,7 +24,8 @@ import kotlinx.coroutines.launch
 class RideForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var started = false
+    private var observerStarted = false
+    private var sessionStarted = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -40,23 +41,14 @@ class RideForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        if (!started) {
-            started = true
-            ensureChannel()
-            val notif = buildNotification(graph.controller.state.value)
-            startForeground(
-                NOTIFICATION_ID,
-                notif,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
-            )
-            graph.runMarker.markRunning()
-            graph.coordinator.startSession()
-
+        if (!observerStarted) {
+            observerStarted = true
             scope.launch {
                 graph.controller.state.collectLatest { state ->
                     val nm = getSystemService(NotificationManager::class.java)
                     when (state) {
                         RideState.Off, is RideState.Fault -> {
+                            sessionStarted = false
                             graph.runMarker.clear()
                             stopForeground(STOP_FOREGROUND_REMOVE)
                             stopSelf()
@@ -67,6 +59,19 @@ class RideForegroundService : Service() {
                     }
                 }
             }
+        }
+
+        if (!sessionStarted) {
+            sessionStarted = true
+            ensureChannel()
+            val notif = buildNotification(graph.controller.state.value)
+            startForeground(
+                NOTIFICATION_ID,
+                notif,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            )
+            graph.runMarker.markRunning()
+            graph.coordinator.startSession()
         }
         return START_NOT_STICKY
     }

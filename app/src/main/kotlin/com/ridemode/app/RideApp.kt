@@ -139,12 +139,17 @@ class RideApp : Application() {
                     null
                 }
             },
-            onCaptureClosed = { btMonitor.clearEarbudMicRouting() },
+            onCaptureClosed = {
+                if (!controller.state.value.isRunning) {
+                    btMonitor.clearEarbudMicRouting()
+                }
+            },
         )
         val speaker = AndroidSpeaker(
             context = this,
             focus = focusController,
             diag = sink,
+            scope = appScope,
             onCooldownNeeded = { ms -> wakeGate.setTtsSpeaking(false, cooldownMs = ms) },
         )
         val contactIndex = AndroidContactIndex(this)

@@ -90,8 +90,12 @@ class RideCoordinator(
         shuttingDown = false
         val settings = settingsFlow.value
         val earbudsPresent = btMonitor.start { connected ->
-            btMonitor.applyInputRouting(connected && settingsFlow.value.inputSource == InputSource.EARBUD_MIC)
-            if (controller.state.value is RideState.Listening) {
+            val useEarbudMic = connected && settingsFlow.value.inputSource == InputSource.EARBUD_MIC
+            btMonitor.applyInputRouting(useEarbudMic)
+            if (controller.state.value is RideState.Listening &&
+                !shuttingDown &&
+                settingsFlow.value.inputSource == InputSource.EARBUD_MIC
+            ) {
                 wakeGate.startListening()
             }
         }
@@ -127,6 +131,7 @@ class RideCoordinator(
             speechEngine.setGrammar(
                 GrammarBuilder.listeningPhrases(allTargets, includeEndCall = allowEndCall),
             )
+            if (shuttingDown || controller.state.value !is RideState.Starting) return@launch
             wakeGate.startListening()
             activeListening = true
             controller.dispatch(RideEvent.Started(earbudsPresent = true))

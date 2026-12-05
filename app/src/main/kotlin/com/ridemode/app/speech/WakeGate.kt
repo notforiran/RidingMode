@@ -24,6 +24,7 @@ import com.ridemode.app.state.WindowKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -31,6 +32,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.cancellation.CancellationException
 
 enum class SpeechCyclePhase { IDLE, ARMED, HEARING, COOLDOWN }
 
@@ -65,8 +67,8 @@ class WakeGate(
 
     private var captureJob: Job? = null
     @Volatile private var cooldownUntilMs: Long = 0L
+    @Volatile private var ttsMuteUntilMs: Long = 0L
     @Volatile private var postWakeUntilMs: Long = 0L
-    @Volatile private var ttsSpeaking: Boolean = false
     @Volatile private var activeWindow: WindowKind? = null
     @Volatile private var includeEndCall: Boolean = false
     @Volatile private var earconPlayedForUtterance: Boolean = false
@@ -85,8 +87,11 @@ class WakeGate(
     val lastLatencyMs: StateFlow<Long?> = _lastLatencyMs.asStateFlow()
 
     fun setTtsSpeaking(speaking: Boolean, cooldownMs: Long = 300L) {
-        ttsSpeaking = speaking
-        if (!speaking) {
+        if (speaking) {
+            // Bounded safety cap (8s max) so a dropped TTS callback can never mute the mic forever.
+            ttsMuteUntilMs = now() + 8_000L
+        } else {
+            ttsMuteUntilMs = 0L
             cooldownUntilMs = now() + cooldownMs
             engine.reset()
             vad.reset()
@@ -112,11 +117,15 @@ class WakeGate(
         knownContactTokens = tokens
     }
 
+    @Synchronized
     fun startListening() {
         val myEpoch = epoch.incrementAndGet()
-        captureJob?.cancel()
+        val prevJob = captureJob
         dupGuard.reset()
         captureJob = scope.launch(Dispatchers.IO) {
+            // Wait for any previous AudioRecord session to fully stop & release before opening a new one.
+            prevJob?.cancelAndJoin()
+            if (epoch.get() != myEpoch) return@launch
             if (!engine.initialize()) {
                 if (epoch.get() == myEpoch) {
                     _phase.value = SpeechCyclePhase.IDLE
@@ -128,10 +137,13 @@ class WakeGate(
         }
     }
 
+    @Synchronized
     fun stopListening() {
         epoch.incrementAndGet()
         captureJob?.cancel()
         captureJob = null
+        postWakeUntilMs = 0L
+        ttsMuteUntilMs = 0L
         _phase.value = SpeechCyclePhase.IDLE
         vad.reset()
     }
@@ -216,7 +228,7 @@ class WakeGate(
                 highPass.processInPlace(frame, read)
 
                 val currentMs = now()
-                if (ttsSpeaking || currentMs < cooldownUntilMs) {
+                if (currentMs < ttsMuteUntilMs || currentMs < cooldownUntilMs) {
                     _phase.value = SpeechCyclePhase.COOLDOWN
                     continue
                 }
@@ -235,7 +247,7 @@ class WakeGate(
                         earconPlayedForUtterance = false
                         lastPartialCmdId = null
                         partialStableHits = 0
-                        cooldownUntilMs = now() + 1_200L
+                        cooldownUntilMs = now() + 600L
                         _phase.value = SpeechCyclePhase.COOLDOWN
                     } else {
                         checkPartialWake(myEpoch)
@@ -252,14 +264,18 @@ class WakeGate(
                 }
             }
             true
-        } catch (_: Exception) {
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
             false
         } finally {
             try { ns?.release() } catch (_: Exception) { }
             highPass.reset()
             try { record.stop() } catch (_: Exception) { }
             try { record.release() } catch (_: Exception) { }
-            onCaptureClosed()
+            if (epoch.get() != myEpoch) {
+                onCaptureClosed()
+            }
         }
     }
 
@@ -319,7 +335,7 @@ class WakeGate(
         val partial = engine.partialResult()?.text?.lowercase() ?: return
         if (partial == "ride" || partial.startsWith("ride ")) {
             earconPlayedForUtterance = true
-            postWakeUntilMs = now() + 5_000L
+            postWakeUntilMs = now() + 6_000L
             _wakeCount.value = _wakeCount.value + 1
             diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_WAKE_DETECTED))
             earcon.playWakeChime()
@@ -356,8 +372,8 @@ class WakeGate(
                 onEvent(WakeGateEvent.CommandRecognized(res.command, latency))
             }
             ParseResult.WakeOnly -> {
-                // User said "Ride" and paused after hearing the chime: allow 5s for the follow-up command.
-                postWakeUntilMs = now() + 5_000L
+                // User said "Ride" and paused after hearing the chime: allow 6s for the follow-up command.
+                postWakeUntilMs = now() + 6_000L
                 _wakeCount.value = _wakeCount.value + 1
                 diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_WAKE_DETECTED))
                 if (!earconPlayedForUtterance) earcon.playWakeChime()
