@@ -28,7 +28,7 @@ jobs:
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKM" --licenses > /dev/null || true
-          "$SDKM" "platforms;android-35" "build-tools;36.0.0"
+          "$SDKM" "platforms;android-37" "build-tools;36.0.0"
 
       - name: Cache Vosk model zip
         id: cache-model

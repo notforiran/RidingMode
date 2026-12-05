@@ -8,7 +8,7 @@ val keystoreFile: String? = System.getenv("RIDE_KEYSTORE_FILE")?.takeIf { it.isN
 
 android {
     namespace = "com.ridemode.app"
-    compileSdk = 35
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.ridemode.app"
