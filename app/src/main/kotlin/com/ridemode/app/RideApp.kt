@@ -87,6 +87,17 @@ class RideApp : Application() {
             runMarker.clear()
         }
 
+        val defaultUncaught = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                sink.record(DiagEvent(System.currentTimeMillis(), Subsystem.SERVICE, DiagCode.FAULT_SERVICE_ERROR, Outcome.ERROR))
+                fileStore.flush()
+                runMarker.clear()
+            } catch (_: Exception) {
+            }
+            defaultUncaught?.uncaughtException(thread, throwable)
+        }
+
         val settingsRepo = SettingsRepository(this)
         val settingsFlow = settingsRepo.settings.stateIn(
             appScope,

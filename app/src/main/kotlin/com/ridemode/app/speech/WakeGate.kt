@@ -319,6 +319,7 @@ class WakeGate(
         val partial = engine.partialResult()?.text?.lowercase() ?: return
         if (partial == "ride" || partial.startsWith("ride ")) {
             earconPlayedForUtterance = true
+            postWakeUntilMs = now() + 5_000L
             _wakeCount.value = _wakeCount.value + 1
             diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_WAKE_DETECTED))
             earcon.playWakeChime()

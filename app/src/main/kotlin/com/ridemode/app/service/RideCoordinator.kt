@@ -435,9 +435,17 @@ class RideCoordinator(
                 speaker.setMutedForCall(false)
                 controller.dispatch(RideEvent.CallEnded)
                 if (controller.state.value is RideState.Listening) {
-                    restoreListeningGrammar()
-                    wakeGate.startListening()
-                    drainHeldNotifications()
+                    scope.launch {
+                        // Give Telecom / Bluetooth ~600ms to release call audio before re-opening mic.
+                        delay(600L)
+                        if (controller.state.value is RideState.Listening && !shuttingDown) {
+                            val earbuds = btMonitor.isEarbudsConnected()
+                            btMonitor.applyInputRouting(earbuds && settingsFlow.value.inputSource == InputSource.EARBUD_MIC)
+                            restoreListeningGrammar()
+                            wakeGate.startListening()
+                            drainHeldNotifications()
+                        }
+                    }
                 }
             }
         }

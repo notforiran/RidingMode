@@ -33,7 +33,7 @@ class EnergyVad(
             // If "speech" lasts > 40 frames (4s) continuously, adapt noise floor slowly in case
             // ambient environment jumped suddenly (e.g. entering loud traffic).
             if (consecutiveSpeechFrames > 40) {
-                noiseFloorRms = (noiseFloorRms * 0.95 + rms * 0.05).coerceIn(40.0, 1200.0)
+                noiseFloorRms = (noiseFloorRms * 0.95 + rms * 0.05).coerceIn(40.0, 380.0)
             }
             remainingHangover = hangoverFrames
             true
@@ -41,7 +41,7 @@ class EnergyVad(
             consecutiveSpeechFrames = 0
             // Update ambient noise floor estimate during non-speech frames.
             val alpha = if (rms > noiseFloorRms) 0.05 else 0.15
-            noiseFloorRms = (noiseFloorRms * (1.0 - alpha) + rms * alpha).coerceIn(40.0, 1200.0)
+            noiseFloorRms = (noiseFloorRms * (1.0 - alpha) + rms * alpha).coerceIn(40.0, 380.0)
 
             if (remainingHangover > 0) {
                 remainingHangover--
