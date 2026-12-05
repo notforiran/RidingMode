@@ -190,8 +190,8 @@ class RideApp : Application() {
             coordinator = coordinator,
             notificationBridge = notificationBridge,
         )
-        // Pre-warm TTS and unpack Vosk model assets in background (no mic/service active)
-        // so ENGINE START plays the rev and "Hello Amin" within ~2 seconds.
+        // Pre-warm TTS, live audio-route monitor, and Vosk asset unpack (no mic/service active)
+        btMonitor.observePassive()
         speaker.initialize()
         appScope.launch(Dispatchers.IO) {
             runCatching { speechEngine.unpackIfNeeded() }

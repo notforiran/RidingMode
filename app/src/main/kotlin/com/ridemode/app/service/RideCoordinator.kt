@@ -80,6 +80,8 @@ class RideCoordinator(
     private val notifHoldQueue = NotificationHoldQueue()
     private var pendingOp: PendingOp? = null
     private var windowTimeoutJob: Job? = null
+    private var incomingDelayJob: Job? = null
+    private var incomingAnnounced = false
     private var contactsCache: List<ContactEntry> = emptyList()
     private var activeListening = false
     @Volatile private var shuttingDown = false
@@ -88,36 +90,26 @@ class RideCoordinator(
         shuttingDown = false
         val settings = settingsFlow.value
         val earbudsPresent = btMonitor.start { connected ->
-            speaker.setEarbudsConnected(connected)
             btMonitor.applyInputRouting(connected && settingsFlow.value.inputSource == InputSource.EARBUD_MIC)
-            if (connected) {
-                controller.dispatch(RideEvent.EarbudsConnected)
-                if (controller.state.value is RideState.Listening) {
-                    wakeGate.startListening()
-                    drainHeldNotifications()
-                }
-            } else {
-                cancelPendingWindow(closeState = false)
-                wakeGate.stopListening()
-                controller.dispatch(RideEvent.EarbudsDisconnected)
+            if (controller.state.value is RideState.Listening) {
+                wakeGate.startListening()
             }
         }
 
+        // Always allow speaking & listening via phone mic + phone speaker even if no headset is connected.
         speaker.initialize()
-        speaker.setEarbudsConnected(earbudsPresent)
+        speaker.setEarbudsConnected(true)
         speaker.setMutedForCall(false)
 
         btMonitor.applyInputRouting(earbudsPresent && settings.inputSource == InputSource.EARBUD_MIC)
 
         // Start the motorcycle rev IMMEDIATELY at ENGINE START while loading contacts & Vosk in parallel!
-        if (earbudsPresent) {
-            wakeGate.setTtsSpeaking(true)
-            onPlayEngineStartRev()
-            scope.launch {
-                delay(1_100L)
-                if (controller.state.value.isRunning) {
-                    speakWithCooldown("Hello Amin", SpeechPriority.COMMAND_REPLY)
-                }
+        wakeGate.setTtsSpeaking(true)
+        onPlayEngineStartRev()
+        scope.launch {
+            delay(1_100L)
+            if (controller.state.value.isRunning && !shuttingDown) {
+                speakWithCooldown("Hello Amin", SpeechPriority.COMMAND_REPLY)
             }
         }
 
@@ -135,11 +127,9 @@ class RideCoordinator(
             speechEngine.setGrammar(
                 GrammarBuilder.listeningPhrases(allTargets, includeEndCall = allowEndCall),
             )
-            if (earbudsPresent) {
-                wakeGate.startListening()
-                activeListening = true
-            }
-            controller.dispatch(RideEvent.Started(earbudsPresent))
+            wakeGate.startListening()
+            activeListening = true
+            controller.dispatch(RideEvent.Started(earbudsPresent = true))
         }
 
         phoneMonitor.start { signal -> handleCallSignal(signal) }
@@ -150,6 +140,9 @@ class RideCoordinator(
         shuttingDown = true
         windowTimeoutJob?.cancel()
         windowTimeoutJob = null
+        incomingDelayJob?.cancel()
+        incomingDelayJob = null
+        incomingAnnounced = false
         pendingOp = null
         activeListening = false
         notifHoldQueue.clear()
@@ -157,15 +150,14 @@ class RideCoordinator(
         wakeGate.stopListening()
         phoneMonitor.stop()
 
-        val earbudsOn = btMonitor.isEarbudsConnected()
-        if (!earbudsOn || controller.state.value is RideState.Fault) {
+        if (controller.state.value is RideState.Fault) {
             btMonitor.stop()
             speaker.stopAll()
             controller.dispatch(RideEvent.ShutdownComplete)
             return
         }
 
-        // Say "Goodbye Amin" via earbuds, then release audio & complete shutdown.
+        // Say "Goodbye Amin", then release audio & complete shutdown.
         scope.launch {
             val spoken = CompletableDeferred<Unit>()
             speaker.speak("Goodbye Amin", SpeechPriority.COMMAND_REPLY) {
@@ -387,26 +379,47 @@ class RideCoordinator(
     private fun handleCallSignal(signal: CallSignal) {
         when (signal) {
             is CallSignal.Ringing -> {
-                diag.record(DiagEvent(now(), Subsystem.PHONE, DiagCode.CALL_INCOMING))
                 val num = signal.incomingNumber?.takeIf { it.isNotBlank() }
-                val announcement = if (num == null) {
-                    "Incoming call, number unavailable"
-                } else {
-                    val latinName = contactIndex.lookupLatinNameByNumber(num)
-                    if (latinName != null) {
-                        "Incoming call from $latinName"
+                if (num != null) {
+                    incomingDelayJob?.cancel()
+                    incomingDelayJob = null
+                    if (incomingAnnounced) return
+                    incomingAnnounced = true
+                    diag.record(DiagEvent(now(), Subsystem.PHONE, DiagCode.CALL_INCOMING))
+                    val nameOrAlias = contactIndex.lookupLatinNameByNumber(num, settingsFlow.value.contactAliases)
+                    val announcement = if (nameOrAlias != null) {
+                        "Incoming call from $nameOrAlias"
                     } else {
                         "Incoming call from number ${TextFormatters.formatDigitsForSpeech(num)}"
                     }
+                    openWindow(
+                        WindowKind.INCOMING_CALL,
+                        PendingOp.IncomingCall,
+                        announcement,
+                        priority = SpeechPriority.INCOMING_CALL,
+                    )
+                } else if (!incomingAnnounced && incomingDelayJob == null) {
+                    // Android often fires a first RINGING broadcast with null number ~35ms before the
+                    // second broadcast containing EXTRA_INCOMING_NUMBER. Wait briefly before falling back.
+                    incomingDelayJob = scope.launch {
+                        delay(350L)
+                        if (!incomingAnnounced) {
+                            incomingAnnounced = true
+                            diag.record(DiagEvent(now(), Subsystem.PHONE, DiagCode.CALL_INCOMING))
+                            openWindow(
+                                WindowKind.INCOMING_CALL,
+                                PendingOp.IncomingCall,
+                                "Incoming call, number unavailable",
+                                priority = SpeechPriority.INCOMING_CALL,
+                            )
+                        }
+                    }
                 }
-                openWindow(
-                    WindowKind.INCOMING_CALL,
-                    PendingOp.IncomingCall,
-                    announcement,
-                    priority = SpeechPriority.INCOMING_CALL,
-                )
             }
             CallSignal.Offhook -> {
+                incomingDelayJob?.cancel()
+                incomingDelayJob = null
+                incomingAnnounced = false
                 cancelPendingWindow(closeState = false)
                 speaker.setMutedForCall(true)
                 controller.dispatch(RideEvent.CallActive)
@@ -415,6 +428,9 @@ class RideCoordinator(
                 }
             }
             CallSignal.Idle -> {
+                incomingDelayJob?.cancel()
+                incomingDelayJob = null
+                incomingAnnounced = false
                 cancelPendingWindow(closeState = false)
                 speaker.setMutedForCall(false)
                 controller.dispatch(RideEvent.CallEnded)

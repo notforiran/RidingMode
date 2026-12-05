@@ -83,7 +83,7 @@ fun MainScreen(
         is RideState.ResponseWindow -> "Listening for answer..."
         is RideState.InCall -> "In call (muted)"
         RideState.WaitingForEarbuds -> "Waiting for earbuds"
-        RideState.Stopping -> "Stopping..."
+        is RideState.Stopping -> "Stopping..."
         is RideState.Fault -> "Issue: ${state.reason}"
     }
 
@@ -183,8 +183,8 @@ fun MainScreen(
                 modifier = Modifier.weight(1f),
             )
             InfoChip(
-                label = "Earbuds",
-                value = if (route.earbudsConnected) "Connected" else "Disconnected",
+                label = "Audio",
+                value = route.outputLabel,
                 modifier = Modifier.weight(1f),
             )
         }

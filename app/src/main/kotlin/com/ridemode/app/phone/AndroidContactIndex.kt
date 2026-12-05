@@ -11,7 +11,7 @@ import com.ridemode.app.core.TextFormatters
 
 interface ContactIndex {
     fun loadContacts(): List<ContactEntry>
-    fun lookupLatinNameByNumber(number: String): String?
+    fun lookupLatinNameByNumber(number: String, aliases: Map<String, String> = emptyMap()): String?
 }
 
 class AndroidContactIndex(private val context: Context) : ContactIndex {
@@ -59,8 +59,11 @@ class AndroidContactIndex(private val context: Context) : ContactIndex {
         return out
     }
 
-    /** Returns the display name only if it is predominantly Latin; otherwise null so caller reads digits. */
-    override fun lookupLatinNameByNumber(number: String): String? {
+    /**
+     * Returns the contact's Latin display name, or a matching English alias if the contact name
+     * is non-Latin (e.g. Persian), or null so the caller reads the digits one by one.
+     */
+    override fun lookupLatinNameByNumber(number: String, aliases: Map<String, String>): String? {
         if (!hasPermission() || number.isBlank()) return null
         val uri = Uri.withAppendedPath(
             ContactsContract.PhoneLookup.CONTENT_FILTER_URI,
@@ -69,14 +72,22 @@ class AndroidContactIndex(private val context: Context) : ContactIndex {
         return try {
             context.contentResolver.query(
                 uri,
-                arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME),
+                arrayOf(
+                    ContactsContract.PhoneLookup.DISPLAY_NAME,
+                    ContactsContract.PhoneLookup.LOOKUP_KEY,
+                ),
                 null,
                 null,
                 null,
             )?.use { cursor ->
                 if (cursor.moveToFirst()) {
                     val name = cursor.getString(0)?.trim()
-                    if (!name.isNullOrEmpty() && TextFormatters.isMostlyLatin(name)) name else null
+                    val lookupKey = cursor.getString(1)?.trim()
+                    when {
+                        !name.isNullOrEmpty() && TextFormatters.isMostlyLatin(name) -> name
+                        !lookupKey.isNullOrEmpty() -> aliases.entries.firstOrNull { it.value == lookupKey }?.key
+                        else -> null
+                    }
                 } else {
                     null
                 }
