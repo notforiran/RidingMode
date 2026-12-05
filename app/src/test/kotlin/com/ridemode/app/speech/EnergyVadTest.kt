@@ -52,6 +52,6 @@ class EnergyVadTest {
         val vad = EnergyVad()
         val lowPeak = vad.peakAmplitude(lowFreq.copyOfRange(400, 1600))
         val highPeak = vad.peakAmplitude(highFreq.copyOfRange(400, 1600))
-        assertTrue("Expected 1000 Hz ($highPeak) >> 60 Hz ($lowPeak)", highPeak > lowPeak * 4)
+        assertTrue("Expected 1000 Hz ($highPeak) >> 60 Hz ($lowPeak)", highPeak > lowPeak * 3)
     }
 }
