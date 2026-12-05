@@ -62,6 +62,7 @@ class RideCoordinator(
     private val settingsFlow: StateFlow<RideSettings>,
     private val permissionProvider: () -> PermissionStatus,
     private val onPlayEngineStartRev: () -> Unit = {},
+    private val onPlayReadyBeep: () -> Unit = {},
     private val diag: DiagSink,
     private val scope: CoroutineScope,
     private val now: () -> Long = System::currentTimeMillis,
@@ -139,6 +140,7 @@ class RideCoordinator(
         pendingOp = null
         activeListening = false
         notifHoldQueue.clear()
+        mediaControl.pauseForShutdown(permissionProvider().notificationListenerEnabled)
         wakeGate.stopListening()
         phoneMonitor.stop()
         btMonitor.stop()
@@ -407,12 +409,21 @@ class RideCoordinator(
         controller.dispatch(RideEvent.WindowRequested(kind))
         speechEngine.setGrammar(GrammarBuilder.windowPhrases(kind))
         wakeGate.setWindowMode(kind)
-        speakWithCooldown(prompt, priority)
-
-        windowTimeoutJob = scope.launch {
-            delay(10_000L)
+        // Speak prompt, then play a short ready pip and start the 10-second response timer.
+        wakeGate.setTtsSpeaking(true)
+        speaker.speak(prompt, priority) {
             if (pendingOp === op) {
-                cancelPendingWindow(closeState = true)
+                onPlayReadyBeep()
+                wakeGate.setTtsSpeaking(false, cooldownMs = 200L)
+                windowTimeoutJob?.cancel()
+                windowTimeoutJob = scope.launch {
+                    delay(10_000L)
+                    if (pendingOp === op) {
+                        cancelPendingWindow(closeState = true)
+                    }
+                }
+            } else {
+                wakeGate.setTtsSpeaking(false, cooldownMs = 250L)
             }
         }
     }

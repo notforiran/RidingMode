@@ -71,11 +71,35 @@ class AndroidSpeaker(
             diag.record(DiagEvent(now(), Subsystem.TTS, DiagCode.TTS_INIT_FAILED, Outcome.ERROR))
             return
         }
-        val langRes = engine.setLanguage(Locale.US)
+        var langRes = engine.setLanguage(Locale.UK)
+        if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+            langRes = engine.setLanguage(Locale.US)
+        }
         if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
             _health.value = TtsHealth.UNAVAILABLE
             diag.record(DiagEvent(now(), Subsystem.TTS, DiagCode.TTS_INIT_FAILED, Outcome.ERROR))
             return
+        }
+        // Pick the highest-quality offline British English voice available on the device.
+        try {
+            val ukOffline = engine.voices
+                ?.filter { v ->
+                    v.locale.language.equals("en", ignoreCase = true) &&
+                        v.locale.country.equals("GB", ignoreCase = true) &&
+                        !v.isNetworkConnectionRequired
+                }
+                ?.sortedWith(
+                    compareByDescending<android.speech.tts.Voice> { it.quality }
+                        .thenByDescending { it.name.contains("gba", ignoreCase = true) || it.name.contains("gbd", ignoreCase = true) }
+                        .thenBy { it.latency },
+                )
+            val best = ukOffline?.firstOrNull()
+            if (best != null) {
+                engine.voice = best
+            }
+            engine.setSpeechRate(0.96f)
+            engine.setPitch(0.98f)
+        } catch (_: Exception) {
         }
         engine.setAudioAttributes(
             AudioAttributes.Builder()

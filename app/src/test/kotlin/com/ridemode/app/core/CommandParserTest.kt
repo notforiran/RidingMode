@@ -105,6 +105,10 @@ class CommandParserTest {
             CommandParser.parseWindow(SpeechHypothesis("two", 0.9f, 0.9f), WindowKind.SIM_CHOICE),
         )
         assertEquals(
+            WindowCommand.One,
+            CommandParser.parseWindowEarlyPartial("sim one", WindowKind.SIM_CHOICE),
+        )
+        assertEquals(
             WindowCommand.Yes,
             CommandParser.parseWindow(SpeechHypothesis("yes", 0.9f, 0.9f), WindowKind.CONFIRM),
         )

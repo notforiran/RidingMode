@@ -106,10 +106,10 @@ class BluetoothAudioMonitor(
         }
     }
 
-    private fun clearEarbudMicRouting() {
+    fun clearEarbudMicRouting() {
         try {
             audioManager.clearCommunicationDevice()
-            if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
+            if (audioManager.mode != AudioManager.MODE_NORMAL) {
                 audioManager.mode = AudioManager.MODE_NORMAL
             }
         } catch (_: Exception) {

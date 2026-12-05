@@ -31,6 +31,7 @@ data class InstalledApp(
 interface MediaControl {
     suspend fun playOrResume(preferredPlayerPackage: String?, hasListenerAccess: Boolean): MediaOpResult
     fun pause(hasListenerAccess: Boolean): MediaOpResult
+    fun pauseForShutdown(hasListenerAccess: Boolean)
     fun next(hasListenerAccess: Boolean): MediaOpResult
     fun previous(hasListenerAccess: Boolean): MediaOpResult
     fun volumeUp()
@@ -55,7 +56,7 @@ class AndroidMediaControl(
     ): MediaOpResult {
         // Step 1: Active or recent MediaSession
         if (hasListenerAccess) {
-            val controller = pickController()
+            val controller = pickController(preferredPlayerPackage)
             if (controller != null) {
                 controller.transportControls.play()
                 diag.record(DiagEvent(now(), Subsystem.MEDIA, DiagCode.MEDIA_PLAY_RESUMED))
@@ -67,8 +68,12 @@ class AndroidMediaControl(
         dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY)
         diag.record(DiagEvent(now(), Subsystem.MEDIA, DiagCode.MEDIA_KEY_DISPATCHED))
         if (hasListenerAccess) {
-            delay(450L)
-            if (pickController() != null) {
+            delay(500L)
+            val appeared = pickController(preferredPlayerPackage)
+            if (appeared != null) {
+                if (appeared.playbackState?.state != PlaybackState.STATE_PLAYING) {
+                    appeared.transportControls.play()
+                }
                 diag.record(DiagEvent(now(), Subsystem.MEDIA, DiagCode.MEDIA_PLAY_RESUMED))
                 return MediaOpResult.Ok
             }
@@ -80,15 +85,26 @@ class AndroidMediaControl(
             val launchIntent = context.packageManager.getLaunchIntentForPackage(candidate.packageName)
             if (launchIntent != null) {
                 launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                context.startActivity(launchIntent)
-                diag.record(DiagEvent(now(), Subsystem.MEDIA, DiagCode.MEDIA_PLAYER_LAUNCHED))
-                val started = if (hasListenerAccess) {
-                    delay(800L)
-                    pickController()?.playbackState?.state == PlaybackState.STATE_PLAYING
-                } else {
-                    false
+                val launched = runCatching { context.startActivity(launchIntent) }.isSuccess
+                if (launched) {
+                    diag.record(DiagEvent(now(), Subsystem.MEDIA, DiagCode.MEDIA_PLAYER_LAUNCHED))
+                    delay(900L)
+                    if (hasListenerAccess) {
+                        val c = pickController(candidate.packageName)
+                        if (c != null && c.playbackState?.state != PlaybackState.STATE_PLAYING) {
+                            c.transportControls.play()
+                            delay(350L)
+                        }
+                    } else {
+                        dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY)
+                    }
+                    val started = if (hasListenerAccess) {
+                        pickController(candidate.packageName)?.playbackState?.state == PlaybackState.STATE_PLAYING
+                    } else {
+                        audioManager.isMusicActive
+                    }
+                    return MediaOpResult.PlayerLaunched(candidate.label, playbackStarted = started)
                 }
-                return MediaOpResult.PlayerLaunched(candidate.label, playbackStarted = started)
             }
         }
 
@@ -98,7 +114,7 @@ class AndroidMediaControl(
 
     override fun pause(hasListenerAccess: Boolean): MediaOpResult {
         if (!hasListenerAccess) return MediaOpResult.NoListenerPermission
-        val controller = pickController() ?: run {
+        val controller = pickController(null) ?: run {
             diag.record(DiagEvent(now(), Subsystem.MEDIA, DiagCode.MEDIA_NO_SESSION, Outcome.REJECTED))
             return MediaOpResult.NoMedia
         }
@@ -107,9 +123,28 @@ class AndroidMediaControl(
         return MediaOpResult.Ok
     }
 
+    override fun pauseForShutdown(hasListenerAccess: Boolean) {
+        try {
+            if (hasListenerAccess) {
+                val sessions = sessionManager.getActiveSessions(listenerComponent)
+                for (s in sessions) {
+                    if (s.playbackState?.state == PlaybackState.STATE_PLAYING) {
+                        s.transportControls.pause()
+                        diag.record(DiagEvent(now(), Subsystem.MEDIA, DiagCode.MEDIA_PAUSED))
+                    }
+                }
+            }
+            if (audioManager.isMusicActive) {
+                dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE)
+                diag.record(DiagEvent(now(), Subsystem.MEDIA, DiagCode.MEDIA_PAUSED))
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     override fun next(hasListenerAccess: Boolean): MediaOpResult {
         if (!hasListenerAccess) return MediaOpResult.NoListenerPermission
-        val controller = pickController() ?: run {
+        val controller = pickController(null) ?: run {
             diag.record(DiagEvent(now(), Subsystem.MEDIA, DiagCode.MEDIA_NO_SESSION, Outcome.REJECTED))
             return MediaOpResult.NoMedia
         }
@@ -120,7 +155,7 @@ class AndroidMediaControl(
 
     override fun previous(hasListenerAccess: Boolean): MediaOpResult {
         if (!hasListenerAccess) return MediaOpResult.NoListenerPermission
-        val controller = pickController() ?: run {
+        val controller = pickController(null) ?: run {
             diag.record(DiagEvent(now(), Subsystem.MEDIA, DiagCode.MEDIA_NO_SESSION, Outcome.REJECTED))
             return MediaOpResult.NoMedia
         }
@@ -149,16 +184,22 @@ class AndroidMediaControl(
         diag.record(DiagEvent(now(), Subsystem.MEDIA, DiagCode.MEDIA_VOLUME_CHANGED))
     }
 
-    private fun pickController(): MediaController? {
+    private fun pickController(preferredPackage: String?): MediaController? {
         val sessions = try {
             sessionManager.getActiveSessions(listenerComponent)
         } catch (_: SecurityException) {
             return null
         }
         if (sessions.isEmpty()) return null
-        return sessions.firstOrNull {
-            it.playbackState?.state == PlaybackState.STATE_PLAYING
-        } ?: sessions.firstOrNull()
+        sessions.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }?.let { return it }
+        if (!preferredPackage.isNullOrBlank()) {
+            sessions.firstOrNull { it.packageName == preferredPackage }?.let { return it }
+        }
+        sessions.firstOrNull {
+            it.packageName.contains("jetaudio", ignoreCase = true) ||
+                it.packageName.contains("telegram", ignoreCase = true)
+        }?.let { return it }
+        return sessions.firstOrNull()
     }
 
     private fun dispatchMediaKey(keyCode: Int) {

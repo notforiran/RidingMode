@@ -127,6 +127,7 @@ class RideApp : Application() {
                     null
                 }
             },
+            onCaptureClosed = { btMonitor.clearEarbudMicRouting() },
         )
         val speaker = AndroidSpeaker(
             context = this,
@@ -154,6 +155,7 @@ class RideApp : Application() {
             settingsFlow = settingsFlow,
             permissionProvider = { PermissionChecker.check(this, listenerComponent) },
             onPlayEngineStartRev = { earcon.playEngineStartRev() },
+            onPlayReadyBeep = { earcon.playReadyBeep() },
             diag = sink,
             scope = appScope,
         )

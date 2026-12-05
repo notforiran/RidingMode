@@ -30,7 +30,7 @@ class SettingsRepository(private val context: Context) {
     val settings: Flow<RideSettings> = context.rideSettingsDataStore.data.map { prefs ->
         RideSettings(
             inputSource = prefs[Keys.INPUT_SOURCE]?.let { runCatching { InputSource.valueOf(it) }.getOrNull() }
-                ?: InputSource.EARBUD_MIC,
+                ?: InputSource.PHONE_MIC,
             defaultSimMode = prefs[Keys.DEFAULT_SIM]?.let { runCatching { DefaultSimMode.valueOf(it) }.getOrNull() }
                 ?: DefaultSimMode.ASK,
             defaultPlayerPackage = prefs[Keys.DEFAULT_PLAYER]?.takeIf { it.isNotBlank() },

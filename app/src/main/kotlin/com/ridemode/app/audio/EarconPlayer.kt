@@ -20,10 +20,16 @@ class EarconPlayer(
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     private val wakePcm: ShortArray = synthesizeChime()
+    private val readyPipPcm: ShortArray = synthesizeReadyPip()
     private val revPcm: ShortArray = synthesizeMotorcycleRev()
 
     fun playWakeChime() {
         playPcm(wakePcm, recordDiag = true)
+    }
+
+    /** Short single pip signaling the user may speak now inside a response window. */
+    fun playReadyBeep() {
+        playPcm(readyPipPcm, recordDiag = false)
     }
 
     /** Plays a ~1.0s motorcycle throttle rev sound on ENGINE START. */
@@ -67,6 +73,22 @@ class EarconPlayer(
         } catch (_: Exception) {
             // Audio cue failure is non-fatal.
         }
+    }
+
+    private fun synthesizeReadyPip(): ShortArray {
+        val sampleRate = 16_000
+        val totalSamples = (sampleRate * 0.065).toInt()
+        val out = ShortArray(totalSamples)
+        for (i in 0 until totalSamples) {
+            val env = when {
+                i < 120 -> i / 120.0
+                i > totalSamples - 180 -> (totalSamples - i) / 180.0
+                else -> 1.0
+            }
+            val s = sin(2.0 * PI * 1046.5 * i / sampleRate) * env * 0.28 * Short.MAX_VALUE
+            out[i] = s.toInt().toShort()
+        }
+        return out
     }
 
     private fun synthesizeChime(): ShortArray {

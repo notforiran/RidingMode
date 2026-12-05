@@ -57,6 +57,7 @@ class WakeGate(
     private val scope: CoroutineScope,
     private val onEvent: (WakeGateEvent) -> Unit,
     private val preferredInputProvider: () -> AudioDeviceInfo? = { null },
+    private val onCaptureClosed: () -> Unit = {},
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     private val epoch = AtomicLong(0L)
@@ -96,6 +97,8 @@ class WakeGate(
 
     fun setWindowMode(kind: WindowKind?) {
         activeWindow = kind
+        lastPartialCmdId = null
+        partialStableHits = 0
         engine.reset()
     }
 
@@ -266,12 +269,34 @@ class WakeGate(
             highPass.reset()
             try { record.stop() } catch (_: Exception) { }
             try { record.release() } catch (_: Exception) { }
+            onCaptureClosed()
         }
     }
 
     private fun checkPartialEarlyDispatch(myEpoch: Long, currentMs: Long): Boolean {
-        if (epoch.get() != myEpoch || activeWindow != null) return false
+        if (epoch.get() != myEpoch) return false
         val partialText = engine.partialResult()?.text ?: return false
+        val window = activeWindow
+        if (window != null) {
+            val wCmd = CommandParser.parseWindowEarlyPartial(partialText, window) ?: run {
+                lastPartialCmdId = null
+                partialStableHits = 0
+                return false
+            }
+            val wId = "WIN:${window.name}:${wCmd::class.simpleName}"
+            if (wId == lastPartialCmdId) {
+                partialStableHits++
+            } else {
+                lastPartialCmdId = wId
+                partialStableHits = 1
+            }
+            if (partialStableHits < 2) return false
+            _lastLatencyMs.value = 0L
+            diag.record(DiagEvent(currentMs, Subsystem.SPEECH, DiagCode.SPEECH_COMMAND_ACCEPTED, Outcome.OK, 0L))
+            onEvent(WakeGateEvent.WindowAnswered(wCmd, window, 0L))
+            return true
+        }
+
         val cmd = CommandParser.parseEarlyPartial(
             partialText = partialText,
             includeEndCall = includeEndCall,

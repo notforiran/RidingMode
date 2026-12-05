@@ -109,37 +109,50 @@ object CommandParser {
         return cmd?.let { ParseResult.Matched(it) } ?: ParseResult.Rejected(RejectReason.NOT_IN_CATALOG)
     }
 
+    fun parseWindowEarlyPartial(
+        partialText: String,
+        kind: WindowKind,
+    ): WindowCommand? {
+        val cleaned = partialText.replace("[unk]", " ").trim()
+        val norm = GrammarBuilder.normalizeTokens(cleaned)
+        if (norm.isEmpty()) return null
+        return matchWindowNorm(norm, kind)
+    }
+
     fun parseWindow(
         hypothesis: SpeechHypothesis,
         kind: WindowKind,
-        minConfidence: Float = DEFAULT_MIN_CONFIDENCE,
+        minConfidence: Float = 0.30f,
     ): WindowCommand? {
-        val norm = GrammarBuilder.normalizeTokens(hypothesis.text)
-        if (norm.isEmpty() || hypothesis.text.contains("[unk]")) return null
+        val withoutTrailingUnk = hypothesis.text.replace(Regex("(\\[unk\\]\\s*)+$"), "").trim()
+        val norm = GrammarBuilder.normalizeTokens(withoutTrailingUnk)
+        if (norm.isEmpty() || withoutTrailingUnk.contains("[unk]")) return null
         if (hypothesis.avgWordConfidence < minConfidence) return null
-        return when (kind) {
-            WindowKind.INCOMING_CALL -> when (norm) {
-                "answer", "accept", "pick up" -> WindowCommand.Answer
-                "reject", "decline", "ignore" -> WindowCommand.Reject
-                else -> null
-            }
-            WindowKind.AMBIGUITY -> when (norm) {
-                "first" -> WindowCommand.First
-                "second" -> WindowCommand.Second
-                "cancel" -> WindowCommand.Cancel
-                else -> null
-            }
-            WindowKind.SIM_CHOICE -> when (norm) {
-                "one" -> WindowCommand.One
-                "two" -> WindowCommand.Two
-                "cancel" -> WindowCommand.Cancel
-                else -> null
-            }
-            WindowKind.CONFIRM -> when (norm) {
-                "yes" -> WindowCommand.Yes
-                "no" -> WindowCommand.No
-                else -> null
-            }
+        return matchWindowNorm(norm, kind)
+    }
+
+    private fun matchWindowNorm(norm: String, kind: WindowKind): WindowCommand? = when (kind) {
+        WindowKind.INCOMING_CALL -> when (norm) {
+            "answer", "accept", "pick up" -> WindowCommand.Answer
+            "reject", "decline", "ignore" -> WindowCommand.Reject
+            else -> null
+        }
+        WindowKind.AMBIGUITY -> when (norm) {
+            "first" -> WindowCommand.First
+            "second" -> WindowCommand.Second
+            "cancel" -> WindowCommand.Cancel
+            else -> null
+        }
+        WindowKind.SIM_CHOICE -> when (norm) {
+            "one", "sim one" -> WindowCommand.One
+            "two", "sim two" -> WindowCommand.Two
+            "cancel" -> WindowCommand.Cancel
+            else -> null
+        }
+        WindowKind.CONFIRM -> when (norm) {
+            "yes" -> WindowCommand.Yes
+            "no" -> WindowCommand.No
+            else -> null
         }
     }
 }

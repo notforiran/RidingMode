@@ -137,7 +137,7 @@ object GrammarBuilder {
     fun windowPhrases(kind: WindowKind): List<String> = when (kind) {
         WindowKind.INCOMING_CALL -> listOf("answer", "accept", "pick up", "reject", "decline", "ignore", "[unk]")
         WindowKind.AMBIGUITY -> listOf("first", "second", "cancel", "[unk]")
-        WindowKind.SIM_CHOICE -> listOf("one", "two", "cancel", "[unk]")
+        WindowKind.SIM_CHOICE -> listOf("one", "two", "sim one", "sim two", "cancel", "[unk]")
         WindowKind.CONFIRM -> listOf("yes", "no", "[unk]")
     }
 
