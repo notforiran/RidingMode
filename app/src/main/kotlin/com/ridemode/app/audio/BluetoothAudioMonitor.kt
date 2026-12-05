@@ -73,11 +73,11 @@ class BluetoothAudioMonitor(
         return outputs.any { isBluetoothOutput(it.type) }
     }
 
-    /** Optional user override for testing only; Phone mic is default to preserve A2DP music quality. */
+    /** Uses Bluetooth earbud mic when connected & enabled; otherwise falls back to phone mic. */
     fun applyInputRouting(useEarbudMic: Boolean) {
-        if (!useEarbudMic) {
+        if (!useEarbudMic || !isEarbudsConnected()) {
             clearEarbudMicRouting()
-            _route.value = _route.value.copy(inputLabel = "Phone mic (A2DP safe)")
+            _route.value = _route.value.copy(inputLabel = "Phone mic")
             diag.record(DiagEvent(now(), Subsystem.AUDIO, DiagCode.INPUT_PHONE_MIC))
             return
         }
@@ -85,18 +85,33 @@ class BluetoothAudioMonitor(
             it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
         }
         if (scoOrBle != null) {
-            audioManager.setCommunicationDevice(scoOrBle)
-            _route.value = _route.value.copy(inputLabel = "Earbud mic (SCO/HFP)")
+            try {
+                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                audioManager.setCommunicationDevice(scoOrBle)
+            } catch (_: Exception) {
+            }
+            _route.value = _route.value.copy(inputLabel = "Earbud mic (Bluetooth)")
             diag.record(DiagEvent(now(), Subsystem.AUDIO, DiagCode.INPUT_EARBUD_MIC))
         } else {
-            _route.value = _route.value.copy(inputLabel = "Phone mic (no BT comm device)")
+            clearEarbudMicRouting()
+            _route.value = _route.value.copy(inputLabel = "Phone mic (no BT mic device)")
             diag.record(DiagEvent(now(), Subsystem.AUDIO, DiagCode.INPUT_PHONE_MIC))
+        }
+    }
+
+    fun findBluetoothInputDevice(): AudioDeviceInfo? {
+        val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+        return inputs.firstOrNull {
+            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
         }
     }
 
     private fun clearEarbudMicRouting() {
         try {
             audioManager.clearCommunicationDevice()
+            if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
+                audioManager.mode = AudioManager.MODE_NORMAL
+            }
         } catch (_: Exception) {
         }
     }

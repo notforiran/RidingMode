@@ -63,17 +63,50 @@ object GrammarBuilder {
         "ride power off",
         "ride cancel",
         "ride play",
+        "ride play music",
         "ride resume",
+        "ride resume music",
+        "ride start music",
         "ride pause",
+        "ride pause music",
         "ride stop music",
         "ride next",
+        "ride next track",
+        "ride next song",
         "ride skip",
         "ride previous",
+        "ride previous track",
         "ride back",
         "ride volume up",
         "ride volume down",
         "ride mute",
         "ride unmute",
+    )
+
+    private val postWakeBodyPhrases = listOf(
+        "stop",
+        "off",
+        "power off",
+        "cancel",
+        "play",
+        "play music",
+        "resume",
+        "resume music",
+        "start music",
+        "pause",
+        "pause music",
+        "stop music",
+        "next",
+        "next track",
+        "next song",
+        "skip",
+        "previous",
+        "previous track",
+        "back",
+        "volume up",
+        "volume down",
+        "mute",
+        "unmute",
     )
 
     private val endCallPhrases = listOf(
@@ -83,13 +116,18 @@ object GrammarBuilder {
     )
 
     fun listeningPhrases(contactPhrases: List<String>, includeEndCall: Boolean): List<String> {
-        val out = LinkedHashSet<String>(basePhrases.size + contactPhrases.size + 4)
+        val out = LinkedHashSet<String>(basePhrases.size + postWakeBodyPhrases.size + contactPhrases.size * 2 + 8)
         out.addAll(basePhrases)
-        if (includeEndCall) out.addAll(endCallPhrases)
+        out.addAll(postWakeBodyPhrases)
+        if (includeEndCall) {
+            out.addAll(endCallPhrases)
+            out.addAll(listOf("end call", "hang up", "disconnect"))
+        }
         for (raw in contactPhrases) {
             val clean = normalizeTokens(raw)
             if (clean.isNotEmpty()) {
                 out.add("ride call $clean")
+                out.add("call $clean")
             }
         }
         out.add("[unk]")

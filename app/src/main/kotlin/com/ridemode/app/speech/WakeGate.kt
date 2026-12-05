@@ -1,6 +1,7 @@
 package com.ridemode.app.speech
 
 import android.annotation.SuppressLint
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -8,6 +9,7 @@ import com.ridemode.app.audio.EarconPlayer
 import com.ridemode.app.core.CommandParser
 import com.ridemode.app.core.DuplicateCommandGuard
 import com.ridemode.app.core.ParseResult
+import com.ridemode.app.core.RejectReason
 import com.ridemode.app.core.SpeechHypothesis
 import com.ridemode.app.core.VoiceCommand
 import com.ridemode.app.core.WindowCommand
@@ -51,6 +53,7 @@ class WakeGate(
     private val diag: DiagSink,
     private val scope: CoroutineScope,
     private val onEvent: (WakeGateEvent) -> Unit,
+    private val preferredInputProvider: () -> AudioDeviceInfo? = { null },
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     private val epoch = AtomicLong(0L)
@@ -59,6 +62,7 @@ class WakeGate(
 
     private var captureJob: Job? = null
     @Volatile private var cooldownUntilMs: Long = 0L
+    @Volatile private var postWakeUntilMs: Long = 0L
     @Volatile private var ttsSpeaking: Boolean = false
     @Volatile private var activeWindow: WindowKind? = null
     @Volatile private var includeEndCall: Boolean = false
@@ -153,14 +157,24 @@ class WakeGate(
         )
         if (minBuf <= 0) return false
         val bufferSize = maxOf(minBuf * 2, 6400)
+        val btInput = preferredInputProvider()
+        val audioSource = if (btInput != null) {
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        } else {
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
+        }
         val record = try {
             AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                audioSource,
                 sampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
                 bufferSize,
-            )
+            ).also { rec ->
+                if (btInput != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+                    rec.preferredDevice = btInput
+                }
+            }
         } catch (_: Exception) {
             return false
         }
@@ -242,8 +256,10 @@ class WakeGate(
             return
         }
 
-        when (val res = CommandParser.parseListening(hyp, includeEndCall = includeEndCall)) {
+        val allowWithoutWake = now() <= postWakeUntilMs
+        when (val res = CommandParser.parseListening(hyp, includeEndCall = includeEndCall, allowWithoutWake = allowWithoutWake)) {
             is ParseResult.Matched -> {
+                postWakeUntilMs = 0L
                 if (!dupGuard.shouldAccept(res.command.id)) {
                     diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_DUPLICATE_IGNORED, Outcome.REJECTED))
                     return
@@ -254,14 +270,18 @@ class WakeGate(
                 onEvent(WakeGateEvent.CommandRecognized(res.command, latency))
             }
             ParseResult.WakeOnly -> {
+                // User said "Ride" and paused after hearing the chime: allow 5s for the follow-up command.
+                postWakeUntilMs = now() + 5_000L
                 _wakeCount.value = _wakeCount.value + 1
                 diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_WAKE_DETECTED))
+                if (!earconPlayedForUtterance) earcon.playWakeChime()
             }
             is ParseResult.Rejected -> {
-                val code = if (res.reason == com.ridemode.app.core.RejectReason.LOW_CONFIDENCE) {
-                    DiagCode.SPEECH_LOW_CONFIDENCE
-                } else {
-                    DiagCode.SPEECH_COMMAND_REJECTED
+                val code = when (res.reason) {
+                    RejectReason.EMPTY_OR_UNK -> DiagCode.SPEECH_REJECTED_UNK
+                    RejectReason.LOW_CONFIDENCE -> DiagCode.SPEECH_LOW_CONFIDENCE
+                    RejectReason.MISSING_WAKE_WORD -> DiagCode.SPEECH_REJECTED_NO_WAKE
+                    RejectReason.NOT_IN_CATALOG -> DiagCode.SPEECH_REJECTED_NOT_CATALOG
                 }
                 diag.record(DiagEvent(now(), Subsystem.SPEECH, code, Outcome.REJECTED))
             }

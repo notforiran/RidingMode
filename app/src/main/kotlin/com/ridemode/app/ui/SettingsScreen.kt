@@ -80,8 +80,8 @@ fun SettingsScreen(
         SectionCard("Audio Input Source") {
             InputSource.entries.forEach { src ->
                 val label = when (src) {
-                    InputSource.PHONE_MIC -> "Phone mic (default — full A2DP music quality)"
-                    InputSource.EARBUD_MIC -> "Earbud mic (lower music quality — test only)"
+                    InputSource.EARBUD_MIC -> "Bluetooth earbud mic when connected (default — phone mic fallback)"
+                    InputSource.PHONE_MIC -> "Always phone mic (higher A2DP music quality)"
                 }
                 Row(
                     Modifier

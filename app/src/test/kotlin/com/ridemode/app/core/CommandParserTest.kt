@@ -10,6 +10,26 @@ import org.junit.Test
 class CommandParserTest {
 
     @Test
+    fun `play music and post-wake window work cleanly`() {
+        val playMusic = CommandParser.parseListening(SpeechHypothesis("ride play music", 0.6f, 0.6f), includeEndCall = false)
+        assertEquals(ParseResult.Matched(VoiceCommand.Play), playMusic)
+
+        val postWakePlay = CommandParser.parseListening(
+            SpeechHypothesis("play music", 0.6f, 0.6f),
+            includeEndCall = false,
+            allowWithoutWake = true,
+        )
+        assertEquals(ParseResult.Matched(VoiceCommand.Play), postWakePlay)
+
+        val postWakeCall = CommandParser.parseListening(
+            SpeechHypothesis("call mom", 0.6f, 0.6f),
+            includeEndCall = false,
+            allowWithoutWake = true,
+        )
+        assertEquals(ParseResult.Matched(VoiceCommand.Call("mom")), postWakeCall)
+    }
+
+    @Test
     fun `unprefixed speech is rejected`() {
         val res = CommandParser.parseListening(SpeechHypothesis("stop", 0.9f, 0.9f), includeEndCall = true)
         assertEquals(ParseResult.Rejected(RejectReason.MISSING_WAKE_WORD), res)

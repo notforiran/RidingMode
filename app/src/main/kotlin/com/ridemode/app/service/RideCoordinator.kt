@@ -82,6 +82,7 @@ class RideCoordinator(
         val settings = settingsFlow.value
         val earbudsPresent = btMonitor.start { connected ->
             speaker.setEarbudsConnected(connected)
+            btMonitor.applyInputRouting(connected && settingsFlow.value.inputSource == InputSource.EARBUD_MIC)
             if (connected) {
                 controller.dispatch(RideEvent.EarbudsConnected)
                 if (controller.state.value is RideState.Listening) {
@@ -99,7 +100,7 @@ class RideCoordinator(
         speaker.setEarbudsConnected(earbudsPresent)
         speaker.setMutedForCall(false)
 
-        btMonitor.applyInputRouting(settings.inputSource == InputSource.EARBUD_MIC)
+        btMonitor.applyInputRouting(earbudsPresent && settings.inputSource == InputSource.EARBUD_MIC)
 
         // Build closed grammar off main thread
         scope.launch(Dispatchers.IO) {

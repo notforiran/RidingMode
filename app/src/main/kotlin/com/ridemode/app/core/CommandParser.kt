@@ -22,33 +22,35 @@ enum class RejectReason {
 }
 
 object CommandParser {
-    const val DEFAULT_MIN_CONFIDENCE = 0.50f
+    const val DEFAULT_MIN_CONFIDENCE = 0.35f
 
     fun parseListening(
         hypothesis: SpeechHypothesis,
         includeEndCall: Boolean,
+        allowWithoutWake: Boolean = false,
         minConfidence: Float = DEFAULT_MIN_CONFIDENCE,
     ): ParseResult {
         val norm = GrammarBuilder.normalizeTokens(hypothesis.text)
-        if (norm.isEmpty() || norm.contains("unk") && hypothesis.text.contains("[unk]")) {
+        if (norm.isEmpty() || (norm.contains("unk") && hypothesis.text.contains("[unk]"))) {
             return ParseResult.Rejected(RejectReason.EMPTY_OR_UNK)
         }
-        if (hypothesis.avgWordConfidence < minConfidence || hypothesis.minWordConfidence < minConfidence * 0.8f) {
+        if (hypothesis.avgWordConfidence < minConfidence || hypothesis.minWordConfidence < minConfidence * 0.75f) {
             return ParseResult.Rejected(RejectReason.LOW_CONFIDENCE)
         }
         if (norm == "ride") return ParseResult.WakeOnly
-        if (!norm.startsWith("ride ")) {
-            return ParseResult.Rejected(RejectReason.MISSING_WAKE_WORD)
+        val body = when {
+            norm.startsWith("ride ") -> norm.removePrefix("ride ").trim()
+            allowWithoutWake -> norm
+            else -> return ParseResult.Rejected(RejectReason.MISSING_WAKE_WORD)
         }
-        val body = norm.removePrefix("ride ").trim()
         val cmd: VoiceCommand? = when (body) {
             "stop", "off", "power off" -> VoiceCommand.StopRide
             "cancel" -> VoiceCommand.Cancel
             "end call", "hang up", "disconnect" -> if (includeEndCall) VoiceCommand.EndCall else null
-            "play", "resume" -> VoiceCommand.Play
-            "pause", "stop music" -> VoiceCommand.Pause
-            "next", "skip" -> VoiceCommand.Next
-            "previous", "back" -> VoiceCommand.Previous
+            "play", "play music", "resume", "resume music", "start music" -> VoiceCommand.Play
+            "pause", "pause music", "stop music" -> VoiceCommand.Pause
+            "next", "next track", "next song", "skip" -> VoiceCommand.Next
+            "previous", "previous track", "back" -> VoiceCommand.Previous
             "volume up" -> VoiceCommand.VolumeUp
             "volume down" -> VoiceCommand.VolumeDown
             "mute" -> VoiceCommand.Mute

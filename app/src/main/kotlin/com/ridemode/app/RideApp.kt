@@ -118,6 +118,15 @@ class RideApp : Application() {
             diag = sink,
             scope = appScope,
             onEvent = { ev -> coordinator.onWakeGateEvent(ev) },
+            preferredInputProvider = {
+                if (settingsFlow.value.inputSource == com.ridemode.app.settings.InputSource.EARBUD_MIC &&
+                    btMonitor.isEarbudsConnected()
+                ) {
+                    btMonitor.findBluetoothInputDevice()
+                } else {
+                    null
+                }
+            },
         )
         val speaker = AndroidSpeaker(
             context = this,
