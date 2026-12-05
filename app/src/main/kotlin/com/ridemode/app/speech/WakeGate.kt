@@ -1,0 +1,270 @@
+package com.ridemode.app.speech
+
+import android.annotation.SuppressLint
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import com.ridemode.app.audio.EarconPlayer
+import com.ridemode.app.core.CommandParser
+import com.ridemode.app.core.DuplicateCommandGuard
+import com.ridemode.app.core.ParseResult
+import com.ridemode.app.core.SpeechHypothesis
+import com.ridemode.app.core.VoiceCommand
+import com.ridemode.app.core.WindowCommand
+import com.ridemode.app.diagnostics.DiagCode
+import com.ridemode.app.diagnostics.DiagEvent
+import com.ridemode.app.diagnostics.DiagSink
+import com.ridemode.app.diagnostics.Outcome
+import com.ridemode.app.diagnostics.Subsystem
+import com.ridemode.app.state.FaultReason
+import com.ridemode.app.state.WindowKind
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
+
+enum class SpeechCyclePhase { IDLE, ARMED, HEARING, COOLDOWN }
+
+sealed interface WakeGateEvent {
+    data class CommandRecognized(val command: VoiceCommand, val latencyMs: Long) : WakeGateEvent
+    data class WindowAnswered(val command: WindowCommand, val kind: WindowKind, val latencyMs: Long) : WakeGateEvent
+    data class MicSampleAmplitude(val peak: Int) : WakeGateEvent
+    data class FatalError(val reason: FaultReason) : WakeGateEvent
+}
+
+/**
+ * Epoch-guarded speech capture + wake gate.
+ * - Enforces single active capture loop.
+ * - Drops stale callbacks using [epoch].
+ * - Discards input while TTS is speaking + 300 ms cooldown.
+ * - Bounded retry (max 3 with 0.5s / 1s / 2s backoff) on AudioRecord errors.
+ */
+class WakeGate(
+    private val engine: SpeechEngine,
+    private val earcon: EarconPlayer,
+    private val diag: DiagSink,
+    private val scope: CoroutineScope,
+    private val onEvent: (WakeGateEvent) -> Unit,
+    private val now: () -> Long = System::currentTimeMillis,
+) {
+    private val epoch = AtomicLong(0L)
+    private val vad = EnergyVad()
+    private val dupGuard = DuplicateCommandGuard(now = now)
+
+    private var captureJob: Job? = null
+    @Volatile private var cooldownUntilMs: Long = 0L
+    @Volatile private var ttsSpeaking: Boolean = false
+    @Volatile private var activeWindow: WindowKind? = null
+    @Volatile private var includeEndCall: Boolean = false
+    @Volatile private var earconPlayedForUtterance: Boolean = false
+    @Volatile private var samplePeakTap: Boolean = false
+
+    private val _phase = MutableStateFlow(SpeechCyclePhase.IDLE)
+    val phase: StateFlow<SpeechCyclePhase> = _phase.asStateFlow()
+
+    private val _wakeCount = MutableStateFlow(0)
+    val wakeCount: StateFlow<Int> = _wakeCount.asStateFlow()
+
+    private val _lastLatencyMs = MutableStateFlow<Long?>(null)
+    val lastLatencyMs: StateFlow<Long?> = _lastLatencyMs.asStateFlow()
+
+    fun setTtsSpeaking(speaking: Boolean, cooldownMs: Long = 300L) {
+        ttsSpeaking = speaking
+        if (!speaking) {
+            cooldownUntilMs = now() + cooldownMs
+            engine.reset()
+            vad.reset()
+        }
+    }
+
+    fun setWindowMode(kind: WindowKind?) {
+        activeWindow = kind
+        engine.reset()
+    }
+
+    fun setIncludeEndCall(enabled: Boolean) {
+        includeEndCall = enabled
+    }
+
+    fun setSamplePeakTap(enabled: Boolean) {
+        samplePeakTap = enabled
+    }
+
+    fun startListening() {
+        val myEpoch = epoch.incrementAndGet()
+        captureJob?.cancel()
+        dupGuard.reset()
+        captureJob = scope.launch(Dispatchers.IO) {
+            if (!engine.initialize()) {
+                if (epoch.get() == myEpoch) {
+                    _phase.value = SpeechCyclePhase.IDLE
+                    onEvent(WakeGateEvent.FatalError(FaultReason.STT_INIT_FAILED))
+                }
+                return@launch
+            }
+            runCaptureLoopWithRetry(myEpoch)
+        }
+    }
+
+    fun stopListening() {
+        epoch.incrementAndGet()
+        captureJob?.cancel()
+        captureJob = null
+        _phase.value = SpeechCyclePhase.IDLE
+        vad.reset()
+    }
+
+    fun release() {
+        stopListening()
+        engine.release()
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun runCaptureLoopWithRetry(myEpoch: Long) {
+        val backoffs = longArrayOf(500L, 1_000L, 2_000L)
+        var attempt = 0
+        while (scope.isActive && epoch.get() == myEpoch) {
+            val ok = runSingleAudioRecordSession(myEpoch)
+            if (ok || epoch.get() != myEpoch || !scope.isActive) return
+            if (attempt >= backoffs.size) {
+                diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_MIC_ERROR, Outcome.ERROR))
+                onEvent(WakeGateEvent.FatalError(FaultReason.MIC_UNAVAILABLE))
+                return
+            }
+            diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_SESSION_RETRY))
+            delay(backoffs[attempt])
+            attempt++
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun runSingleAudioRecordSession(myEpoch: Long): Boolean {
+        val sampleRate = 16_000
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        )
+        if (minBuf <= 0) return false
+        val bufferSize = maxOf(minBuf * 2, 6400)
+        val record = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufferSize,
+            )
+        } catch (_: Exception) {
+            return false
+        }
+        if (record.state != AudioRecord.STATE_INITIALIZED) {
+            record.release()
+            return false
+        }
+
+        val frame = ShortArray(1600) // 100 ms chunks at 16 kHz
+        return try {
+            record.startRecording()
+            _phase.value = SpeechCyclePhase.ARMED
+            while (epoch.get() == myEpoch) {
+                val read = record.read(frame, 0, frame.size)
+                if (read < 0) return false
+                if (read == 0) continue
+
+                if (samplePeakTap) {
+                    onEvent(WakeGateEvent.MicSampleAmplitude(vad.peakAmplitude(frame, read)))
+                }
+
+                val currentMs = now()
+                if (ttsSpeaking || currentMs < cooldownUntilMs) {
+                    _phase.value = SpeechCyclePhase.COOLDOWN
+                    continue
+                }
+
+                if (!vad.isSpeech(frame, read)) {
+                    _phase.value = SpeechCyclePhase.ARMED
+                    continue
+                }
+
+                _phase.value = SpeechCyclePhase.HEARING
+                val speechEnd = engine.acceptWaveform(frame, read)
+                if (!speechEnd) {
+                    checkPartialWake(myEpoch)
+                } else {
+                    val hyp = engine.finalResult()
+                    earconPlayedForUtterance = false
+                    if (hyp != null) {
+                        dispatchHypothesis(myEpoch, hyp, speechEndMs = now())
+                    }
+                    _phase.value = SpeechCyclePhase.ARMED
+                }
+            }
+            true
+        } catch (_: Exception) {
+            false
+        } finally {
+            try { record.stop() } catch (_: Exception) { }
+            try { record.release() } catch (_: Exception) { }
+        }
+    }
+
+    private fun checkPartialWake(myEpoch: Long) {
+        if (epoch.get() != myEpoch || earconPlayedForUtterance || activeWindow != null) return
+        val partial = engine.partialResult()?.text?.lowercase() ?: return
+        if (partial == "ride" || partial.startsWith("ride ")) {
+            earconPlayedForUtterance = true
+            _wakeCount.value = _wakeCount.value + 1
+            diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_WAKE_DETECTED))
+            earcon.playWakeChime()
+        }
+    }
+
+    private fun dispatchHypothesis(myEpoch: Long, hyp: SpeechHypothesis, speechEndMs: Long) {
+        if (epoch.get() != myEpoch) return
+        val window = activeWindow
+        if (window != null) {
+            val wCmd = CommandParser.parseWindow(hyp, window)
+            if (wCmd != null) {
+                val latency = (now() - speechEndMs).coerceAtLeast(0L)
+                _lastLatencyMs.value = latency
+                diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_COMMAND_ACCEPTED, Outcome.OK, latency))
+                onEvent(WakeGateEvent.WindowAnswered(wCmd, window, latency))
+            } else {
+                diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_COMMAND_REJECTED, Outcome.REJECTED))
+            }
+            return
+        }
+
+        when (val res = CommandParser.parseListening(hyp, includeEndCall = includeEndCall)) {
+            is ParseResult.Matched -> {
+                if (!dupGuard.shouldAccept(res.command.id)) {
+                    diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_DUPLICATE_IGNORED, Outcome.REJECTED))
+                    return
+                }
+                val latency = (now() - speechEndMs).coerceAtLeast(0L)
+                _lastLatencyMs.value = latency
+                diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_COMMAND_ACCEPTED, Outcome.OK, latency))
+                onEvent(WakeGateEvent.CommandRecognized(res.command, latency))
+            }
+            ParseResult.WakeOnly -> {
+                _wakeCount.value = _wakeCount.value + 1
+                diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_WAKE_DETECTED))
+            }
+            is ParseResult.Rejected -> {
+                val code = if (res.reason == com.ridemode.app.core.RejectReason.LOW_CONFIDENCE) {
+                    DiagCode.SPEECH_LOW_CONFIDENCE
+                } else {
+                    DiagCode.SPEECH_COMMAND_REJECTED
+                }
+                diag.record(DiagEvent(now(), Subsystem.SPEECH, code, Outcome.REJECTED))
+            }
+        }
+    }
+}

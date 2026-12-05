@@ -1,0 +1,9 @@
+# ADR-009: Stage 3 foundation choices
+Status: accepted. Build NOT yet run on Gradle/AGP (no Maven/Google access in the authoring sandbox).
+- AGP 9.1.1 (Android docs, updated 2026-11-27): needs Gradle 9.3.1 (min = default), JDK 17, SDK Build Tools 36.0.0, built-in Kotlin (KGP 2.2.10 runtime dependency; do NOT apply org.jetbrains.kotlin.android). Newer AGP 9.2 exists (needs Gradle 9.4.1); not used, to stay on a fully documented combination. Upgrading is a separate decision.
+- Gradle 9.3.1 wrapper generated with `gradle wrapper`; distributionSha256Sum taken from the file downloaded from github.com/gradle/gradle-distributions (not compared with gradle.org/release-checksums). A wrong hash makes the wrapper fail loudly, never silently.
+- compileSdk/targetSdk 35 (Android 15 device), minSdk 31 (TelephonyCallback, modern permission model). AGP 9.1 supports up to API 37.
+- Dependencies in Stage 3: kotlinx-coroutines-core 1.10.2 (StateFlow), JUnit 4.13.2 (tests). Nothing else. Compose is deferred to Stage 8 so its BOM is chosen when needed; Stage 3 uses a plain Activity placeholder. Vosk is added in Stage 4.
+- Dependency lockfiles are NOT in the repo: they need one online build to generate (`./gradlew dependencies --write-locks`). Exact pinned versions in the catalog are the interim control.
+- Release build: minify OFF (JNA/Vosk reflection would need keep rules; size is irrelevant for sideload). Signed with a personal keystore from CI secrets, else the debug key with a visible CI warning.
+- Verification done in the authoring sandbox: pure-Kotlin core + tests compiled with kotlinc 2.2.10 (-Werror, JVM target 17) and run with JUnit 4.13.2: 29 tests pass; a deliberately broken shutdown path is caught by 3 tests. Android glue (RideApp, MainActivity) compiled against android.jar API 35 stubs. Not verified: Gradle sync, AGP tasks, lint, aapt2 check, CI workflow syntax/behavior, APK install.

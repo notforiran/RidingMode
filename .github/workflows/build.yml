@@ -1,0 +1,93 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      KS_B64: ${{ secrets.RIDE_KEYSTORE_BASE64 }}
+      MODEL_URL: "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
+      MODEL_NAME: "vosk-model-small-en-us-0.15"
+      # Pin after comparing the first CI output against https://alphacephei.com/vosk/models (ADR-002).
+      MODEL_SHA256: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK packages
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-35" "build-tools;36.0.0"
+
+      - name: Cache Vosk model zip
+        id: cache-model
+        uses: actions/cache@v4
+        with:
+          path: .cache/vosk
+          key: vosk-model-small-en-us-0.15-v1
+
+      - name: Download, verify, and unpack Vosk model
+        run: |
+          mkdir -p .cache/vosk app/src/main/assets
+          ZIP=".cache/vosk/${MODEL_NAME}.zip"
+          if [ ! -f "$ZIP" ]; then
+            curl -fsSL -o "$ZIP" "$MODEL_URL"
+          fi
+          ACTUAL_SHA=$(sha256sum "$ZIP" | awk '{print $1}')
+          if [ -n "$MODEL_SHA256" ]; then
+            if [ "$ACTUAL_SHA" != "$MODEL_SHA256" ]; then
+              echo "FAIL: Vosk model SHA-256 mismatch! expected=$MODEL_SHA256 actual=$ACTUAL_SHA"
+              exit 1
+            fi
+            echo "OK: Vosk model SHA-256 verified ($ACTUAL_SHA)"
+          else
+            echo "::warning::MODEL_SHA256 is not pinned yet (ADR-002). Computed SHA-256: $ACTUAL_SHA"
+          fi
+          rm -rf "app/src/main/assets/${MODEL_NAME}"
+          unzip -q "$ZIP" -d app/src/main/assets
+
+      - name: Decode signing keystore (optional)
+        if: env.KS_B64 != ''
+        run: |
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/ride.jks"
+          echo "RIDE_KEYSTORE_FILE=$RUNNER_TEMP/ride.jks" >> "$GITHUB_ENV"
+          echo "RIDE_KEYSTORE_PASSWORD=${{ secrets.RIDE_KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
+          echo "RIDE_KEY_ALIAS=${{ secrets.RIDE_KEY_ALIAS }}" >> "$GITHUB_ENV"
+          echo "RIDE_KEY_PASSWORD=${{ secrets.RIDE_KEY_PASSWORD }}" >> "$GITHUB_ENV"
+
+      - name: Signing notice
+        if: env.KS_B64 == ''
+        run: |
+          echo "::warning::No keystore secret set. APK is signed with the DEBUG key. Updating over a differently signed install will fail."
+
+      - name: Unit tests, lint, release APK
+        run: ./gradlew --no-daemon testDebugUnitTest lintRelease assembleRelease
+
+      - name: No-network check
+        run: scripts/check_no_internet.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ridemode-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reports
+          path: |
+            app/build/reports/
+            app/build/test-results/
+          if-no-files-found: ignore

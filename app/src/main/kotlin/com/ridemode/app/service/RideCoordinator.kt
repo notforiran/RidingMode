@@ -1,0 +1,451 @@
+package com.ridemode.app.service
+
+import com.ridemode.app.audio.BluetoothAudioMonitor
+import com.ridemode.app.core.GrammarBuilder
+import com.ridemode.app.core.TextFormatters
+import com.ridemode.app.core.VoiceCommand
+import com.ridemode.app.core.WindowCommand
+import com.ridemode.app.diagnostics.DiagCode
+import com.ridemode.app.diagnostics.DiagEvent
+import com.ridemode.app.diagnostics.DiagSink
+import com.ridemode.app.diagnostics.Outcome
+import com.ridemode.app.diagnostics.Subsystem
+import com.ridemode.app.media.MediaControl
+import com.ridemode.app.media.MediaOpResult
+import com.ridemode.app.notifications.NotificationHoldQueue
+import com.ridemode.app.permissions.PermissionStatus
+import com.ridemode.app.phone.CallControl
+import com.ridemode.app.phone.CallOpResult
+import com.ridemode.app.phone.CallSignal
+import com.ridemode.app.phone.CallVoiceCapabilityTester
+import com.ridemode.app.phone.ContactEntry
+import com.ridemode.app.phone.ContactIndex
+import com.ridemode.app.phone.ContactMatcher
+import com.ridemode.app.phone.MatchDecision
+import com.ridemode.app.phone.PhoneStateMonitor
+import com.ridemode.app.settings.CallVoiceCapability
+import com.ridemode.app.settings.DefaultSimMode
+import com.ridemode.app.settings.InputSource
+import com.ridemode.app.settings.RideSettings
+import com.ridemode.app.speech.SpeechEngine
+import com.ridemode.app.speech.WakeGate
+import com.ridemode.app.speech.WakeGateEvent
+import com.ridemode.app.state.FaultReason
+import com.ridemode.app.state.RideController
+import com.ridemode.app.state.RideEvent
+import com.ridemode.app.state.RideState
+import com.ridemode.app.state.StopReason
+import com.ridemode.app.state.WindowKind
+import com.ridemode.app.tts.Speaker
+import com.ridemode.app.tts.SpeechPriority
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+
+/**
+ * Coordinates all runtime subsystems while the foreground service is active.
+ */
+class RideCoordinator(
+    private val controller: RideController,
+    private val speechEngine: SpeechEngine,
+    private val wakeGate: WakeGate,
+    private val speaker: Speaker,
+    private val btMonitor: BluetoothAudioMonitor,
+    private val phoneMonitor: PhoneStateMonitor,
+    private val callControl: CallControl,
+    private val contactIndex: ContactIndex,
+    private val capabilityTester: CallVoiceCapabilityTester,
+    private val mediaControl: MediaControl,
+    private val settingsFlow: StateFlow<RideSettings>,
+    private val permissionProvider: () -> PermissionStatus,
+    private val diag: DiagSink,
+    private val scope: CoroutineScope,
+    private val now: () -> Long = System::currentTimeMillis,
+) {
+    private sealed interface PendingOp {
+        data object IncomingCall : PendingOp
+        data class Ambiguity(val first: ContactEntry, val second: ContactEntry) : PendingOp
+        data class Confirm(val candidate: ContactEntry) : PendingOp
+        data class SimChoice(val entry: ContactEntry) : PendingOp
+    }
+
+    private val notifHoldQueue = NotificationHoldQueue()
+    private var pendingOp: PendingOp? = null
+    private var windowTimeoutJob: Job? = null
+    private var contactsCache: List<ContactEntry> = emptyList()
+    private var activeListening = false
+
+    fun startSession() {
+        val settings = settingsFlow.value
+        val earbudsPresent = btMonitor.start { connected ->
+            speaker.setEarbudsConnected(connected)
+            if (connected) {
+                controller.dispatch(RideEvent.EarbudsConnected)
+                if (controller.state.value is RideState.Listening) {
+                    wakeGate.startListening()
+                    drainHeldNotifications()
+                }
+            } else {
+                cancelPendingWindow(closeState = false)
+                wakeGate.stopListening()
+                controller.dispatch(RideEvent.EarbudsDisconnected)
+            }
+        }
+
+        speaker.initialize()
+        speaker.setEarbudsConnected(earbudsPresent)
+        speaker.setMutedForCall(false)
+
+        btMonitor.applyInputRouting(settings.inputSource == InputSource.EARBUD_MIC)
+
+        // Build closed grammar off main thread
+        scope.launch(Dispatchers.IO) {
+            contactsCache = contactIndex.loadContacts()
+            val latinNames = contactsCache
+                .filter { TextFormatters.isMostlyLatin(it.displayName) }
+                .map { it.displayName }
+            val aliasNames = settings.contactAliases.keys.toList()
+            val allowEndCall = settings.callVoiceCapability == CallVoiceCapability.SUPPORTED
+            wakeGate.setIncludeEndCall(allowEndCall)
+            speechEngine.setGrammar(
+                GrammarBuilder.listeningPhrases(latinNames + aliasNames, includeEndCall = allowEndCall),
+            )
+            if (earbudsPresent) {
+                wakeGate.startListening()
+                activeListening = true
+            }
+            controller.dispatch(RideEvent.Started(earbudsPresent))
+        }
+
+        phoneMonitor.start { signal -> handleCallSignal(signal) }
+    }
+
+    fun shutdown() {
+        windowTimeoutJob?.cancel()
+        windowTimeoutJob = null
+        pendingOp = null
+        activeListening = false
+        notifHoldQueue.clear()
+        wakeGate.stopListening()
+        phoneMonitor.stop()
+        btMonitor.stop()
+        speaker.stopAll()
+        speaker.release()
+        controller.dispatch(RideEvent.ShutdownComplete)
+    }
+
+    fun onWakeGateEvent(event: WakeGateEvent) {
+        when (event) {
+            is WakeGateEvent.CommandRecognized -> handleVoiceCommand(event.command)
+            is WakeGateEvent.WindowAnswered -> handleWindowAnswer(event.command, event.kind)
+            is WakeGateEvent.MicSampleAmplitude -> capabilityTester.onMicPeak(event.peak)
+            is WakeGateEvent.FatalError -> {
+                val reason = if (event.reason == FaultReason.MIC_UNAVAILABLE && !permissionProvider().recordAudio) {
+                    FaultReason.PERMISSION_REVOKED
+                } else {
+                    event.reason
+                }
+                controller.dispatch(RideEvent.ErrorRaised(reason))
+            }
+        }
+    }
+
+    fun onNotificationPosted(spokenText: String) {
+        val st = controller.state.value
+        if (st is RideState.Listening && !speaker.isSpeaking.value) {
+            diag.record(DiagEvent(now(), Subsystem.NOTIFICATIONS, DiagCode.NOTIF_SPOKEN))
+            speakWithCooldown(spokenText, SpeechPriority.NOTIFICATION)
+        } else if (st is RideState.InCall || st is RideState.ResponseWindow) {
+            val dropped = notifHoldQueue.enqueue(spokenText, now())
+            diag.record(DiagEvent(now(), Subsystem.NOTIFICATIONS, DiagCode.NOTIF_QUEUED))
+            if (dropped > 0) {
+                diag.record(DiagEvent(now(), Subsystem.NOTIFICATIONS, DiagCode.NOTIF_DROPPED, Outcome.REJECTED))
+            }
+        }
+    }
+
+    fun runCallVoiceCapabilityTest(onResult: (CallVoiceCapability) -> Unit) {
+        val currentPhrases = GrammarBuilder.listeningPhrases(emptyList(), includeEndCall = true)
+        speechEngine.setGrammar(currentPhrases)
+        wakeGate.setIncludeEndCall(true)
+        wakeGate.startListening()
+        capabilityTester.runTest(
+            enableTestTap = { enabled -> wakeGate.setSamplePeakTap(enabled) },
+            onFinished = { result ->
+                val allowEnd = result == CallVoiceCapability.SUPPORTED
+                wakeGate.setIncludeEndCall(allowEnd)
+                if (controller.state.value is RideState.InCall && !allowEnd) {
+                    wakeGate.stopListening()
+                }
+                onResult(result)
+            },
+        )
+    }
+
+    private fun handleVoiceCommand(cmd: VoiceCommand) {
+        if (cmd is VoiceCommand.EndCall && capabilityTester.status.value == com.ridemode.app.phone.CapabilityTestStatus.RUNNING_WAIT_PHRASE) {
+            capabilityTester.onEndCallPhraseHeard()
+            return
+        }
+
+        when (cmd) {
+            VoiceCommand.StopRide -> {
+                controller.dispatch(RideEvent.StopRequested(StopReason.VOICE))
+            }
+            VoiceCommand.Cancel -> {
+                cancelPendingWindow(closeState = true)
+            }
+            is VoiceCommand.Call -> handleCallCommand(cmd.query)
+            VoiceCommand.EndCall -> {
+                if (settingsFlow.value.callVoiceCapability == CallVoiceCapability.SUPPORTED) {
+                    callControl.endActiveCall()
+                }
+            }
+            VoiceCommand.Play -> scope.launch {
+                val hasNotif = permissionProvider().notificationListenerEnabled
+                when (val res = mediaControl.playOrResume(settingsFlow.value.defaultPlayerPackage, hasNotif)) {
+                    is MediaOpResult.PlayerLaunched -> {
+                        val msg = if (res.playbackStarted) {
+                            "Starting ${res.appLabel}"
+                        } else {
+                            "Starting ${res.appLabel}. Playback did not start"
+                        }
+                        speakWithCooldown(msg, SpeechPriority.COMMAND_REPLY)
+                    }
+                    MediaOpResult.NoMedia, MediaOpResult.NoListenerPermission ->
+                        speakWithCooldown("No active media", SpeechPriority.COMMAND_REPLY)
+                    MediaOpResult.Ok -> Unit
+                }
+            }
+            VoiceCommand.Pause -> {
+                val res = mediaControl.pause(permissionProvider().notificationListenerEnabled)
+                if (res != MediaOpResult.Ok) speakWithCooldown("No active media", SpeechPriority.COMMAND_REPLY)
+            }
+            VoiceCommand.Next -> {
+                val res = mediaControl.next(permissionProvider().notificationListenerEnabled)
+                if (res != MediaOpResult.Ok) speakWithCooldown("No active media", SpeechPriority.COMMAND_REPLY)
+            }
+            VoiceCommand.Previous -> {
+                val res = mediaControl.previous(permissionProvider().notificationListenerEnabled)
+                if (res != MediaOpResult.Ok) speakWithCooldown("No active media", SpeechPriority.COMMAND_REPLY)
+            }
+            VoiceCommand.VolumeUp -> mediaControl.volumeUp()
+            VoiceCommand.VolumeDown -> mediaControl.volumeDown()
+            VoiceCommand.Mute -> mediaControl.mute()
+            VoiceCommand.Unmute -> mediaControl.unmute()
+        }
+    }
+
+    private fun handleCallCommand(query: String) {
+        val perms = permissionProvider()
+        if (!perms.readContacts || !perms.callPhone) {
+            diag.record(DiagEvent(now(), Subsystem.PHONE, DiagCode.PERM_MISSING, Outcome.REJECTED))
+            speakWithCooldown("Call permission missing", SpeechPriority.COMMAND_REPLY)
+            return
+        }
+        val settings = settingsFlow.value
+        when (val decision = ContactMatcher.match(query, contactsCache, settings.contactAliases)) {
+            is MatchDecision.Confident -> startCallOrAskSim(decision.entry)
+            is MatchDecision.Ambiguous -> {
+                diag.record(DiagEvent(now(), Subsystem.PHONE, DiagCode.CALL_AMBIGUOUS))
+                openWindow(
+                    WindowKind.AMBIGUITY,
+                    PendingOp.Ambiguity(decision.first, decision.second),
+                    "Did you mean ${decision.first.displayName} or ${decision.second.displayName}? Say first or second.",
+                )
+            }
+            is MatchDecision.LowConfidence -> {
+                diag.record(DiagEvent(now(), Subsystem.PHONE, DiagCode.CALL_CONFIRM_ASKED))
+                openWindow(
+                    WindowKind.CONFIRM,
+                    PendingOp.Confirm(decision.candidate),
+                    "Did you mean ${decision.candidate.displayName}? Yes or no.",
+                )
+            }
+            MatchDecision.None -> {
+                diag.record(DiagEvent(now(), Subsystem.PHONE, DiagCode.CALL_NO_MATCH, Outcome.REJECTED))
+                speakWithCooldown("Contact not found", SpeechPriority.COMMAND_REPLY)
+            }
+        }
+    }
+
+    private fun startCallOrAskSim(entry: ContactEntry) {
+        val settings = settingsFlow.value
+        val sims = callControl.availableSimSlots()
+        when {
+            settings.defaultSimMode == DefaultSimMode.SIM_1 -> placeCallAndAnnounce(entry, 0)
+            settings.defaultSimMode == DefaultSimMode.SIM_2 -> placeCallAndAnnounce(entry, 1)
+            sims.size >= 2 -> {
+                diag.record(DiagEvent(now(), Subsystem.PHONE, DiagCode.CALL_SIM_ASKED))
+                openWindow(
+                    WindowKind.SIM_CHOICE,
+                    PendingOp.SimChoice(entry),
+                    "Which SIM? One or two?",
+                )
+            }
+            else -> placeCallAndAnnounce(entry, null)
+        }
+    }
+
+    private fun placeCallAndAnnounce(entry: ContactEntry, simIndex: Int?) {
+        speakWithCooldown("Calling ${entry.displayName}", SpeechPriority.COMMAND_REPLY) {
+            val res = callControl.placeCall(entry.phoneNumber, simIndex)
+            if (res != CallOpResult.Success) {
+                speakWithCooldown("Could not place call", SpeechPriority.COMMAND_REPLY)
+            }
+        }
+    }
+
+    private fun handleWindowAnswer(cmd: WindowCommand, kind: WindowKind) {
+        val op = pendingOp ?: return
+        cancelPendingWindow(closeState = true)
+        when (kind) {
+            WindowKind.INCOMING_CALL -> if (op is PendingOp.IncomingCall) {
+                when (cmd) {
+                    WindowCommand.Answer -> {
+                        val res = callControl.acceptIncomingCall()
+                        if (res != CallOpResult.Success) {
+                            speakWithCooldown("Could not answer call", SpeechPriority.COMMAND_REPLY)
+                        }
+                        // On success: stay silent per §4.2!
+                    }
+                    WindowCommand.Reject -> {
+                        val res = callControl.rejectIncomingCall()
+                        if (res == CallOpResult.Success) {
+                            speakWithCooldown("Call rejected", SpeechPriority.COMMAND_REPLY)
+                        } else {
+                            speakWithCooldown("Could not reject call", SpeechPriority.COMMAND_REPLY)
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+            WindowKind.AMBIGUITY -> if (op is PendingOp.Ambiguity) {
+                when (cmd) {
+                    WindowCommand.First -> startCallOrAskSim(op.first)
+                    WindowCommand.Second -> startCallOrAskSim(op.second)
+                    else -> Unit
+                }
+            }
+            WindowKind.SIM_CHOICE -> if (op is PendingOp.SimChoice) {
+                when (cmd) {
+                    WindowCommand.One -> placeCallAndAnnounce(op.entry, 0)
+                    WindowCommand.Two -> placeCallAndAnnounce(op.entry, 1)
+                    else -> Unit
+                }
+            }
+            WindowKind.CONFIRM -> if (op is PendingOp.Confirm) {
+                if (cmd == WindowCommand.Yes) startCallOrAskSim(op.candidate)
+            }
+        }
+    }
+
+    private fun handleCallSignal(signal: CallSignal) {
+        when (signal) {
+            is CallSignal.Ringing -> {
+                diag.record(DiagEvent(now(), Subsystem.PHONE, DiagCode.CALL_INCOMING))
+                val num = signal.incomingNumber?.takeIf { it.isNotBlank() }
+                val announcement = if (num == null) {
+                    "Incoming call, number unavailable"
+                } else {
+                    val latinName = contactIndex.lookupLatinNameByNumber(num)
+                    if (latinName != null) {
+                        "Incoming call from $latinName"
+                    } else {
+                        "Incoming call from number ${TextFormatters.formatDigitsForSpeech(num)}"
+                    }
+                }
+                openWindow(
+                    WindowKind.INCOMING_CALL,
+                    PendingOp.IncomingCall,
+                    announcement,
+                    priority = SpeechPriority.INCOMING_CALL,
+                )
+            }
+            CallSignal.Offhook -> {
+                cancelPendingWindow(closeState = false)
+                speaker.setMutedForCall(true)
+                controller.dispatch(RideEvent.CallActive)
+                if (settingsFlow.value.callVoiceCapability != CallVoiceCapability.SUPPORTED) {
+                    wakeGate.stopListening()
+                }
+            }
+            CallSignal.Idle -> {
+                cancelPendingWindow(closeState = false)
+                speaker.setMutedForCall(false)
+                controller.dispatch(RideEvent.CallEnded)
+                if (controller.state.value is RideState.Listening) {
+                    restoreListeningGrammar()
+                    wakeGate.startListening()
+                    drainHeldNotifications()
+                }
+            }
+        }
+    }
+
+    private fun openWindow(
+        kind: WindowKind,
+        op: PendingOp,
+        prompt: String,
+        priority: SpeechPriority = SpeechPriority.COMMAND_REPLY,
+    ) {
+        windowTimeoutJob?.cancel()
+        pendingOp = op
+        controller.dispatch(RideEvent.WindowRequested(kind))
+        speechEngine.setGrammar(GrammarBuilder.windowPhrases(kind))
+        wakeGate.setWindowMode(kind)
+        speakWithCooldown(prompt, priority)
+
+        windowTimeoutJob = scope.launch {
+            delay(10_000L)
+            if (pendingOp === op) {
+                cancelPendingWindow(closeState = true)
+            }
+        }
+    }
+
+    private fun cancelPendingWindow(closeState: Boolean) {
+        windowTimeoutJob?.cancel()
+        windowTimeoutJob = null
+        pendingOp = null
+        wakeGate.setWindowMode(null)
+        restoreListeningGrammar()
+        if (closeState) {
+            controller.dispatch(RideEvent.WindowClosed)
+        }
+    }
+
+    private fun restoreListeningGrammar() {
+        val settings = settingsFlow.value
+        val latinNames = contactsCache
+            .filter { TextFormatters.isMostlyLatin(it.displayName) }
+            .map { it.displayName }
+        val aliasNames = settings.contactAliases.keys.toList()
+        val allowEndCall = settings.callVoiceCapability == CallVoiceCapability.SUPPORTED
+        speechEngine.setGrammar(
+            GrammarBuilder.listeningPhrases(latinNames + aliasNames, includeEndCall = allowEndCall),
+        )
+    }
+
+    private fun speakWithCooldown(
+        text: String,
+        priority: SpeechPriority,
+        onDone: (() -> Unit)? = null,
+    ) {
+        wakeGate.setTtsSpeaking(true)
+        speaker.speak(text, priority) {
+            wakeGate.setTtsSpeaking(false, cooldownMs = 300L)
+            onDone?.invoke()
+        }
+    }
+
+    private fun drainHeldNotifications() {
+        val held = notifHoldQueue.drainReady(now())
+        for (text in held) {
+            speakWithCooldown(text, SpeechPriority.NOTIFICATION)
+        }
+    }
+}

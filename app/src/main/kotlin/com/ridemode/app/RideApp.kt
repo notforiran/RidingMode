@@ -1,0 +1,182 @@
+package com.ridemode.app
+
+import android.app.Application
+import android.content.ComponentName
+import android.util.Log
+import com.ridemode.app.audio.AudioFocusController
+import com.ridemode.app.audio.BluetoothAudioMonitor
+import com.ridemode.app.audio.EarconPlayer
+import com.ridemode.app.diagnostics.DiagBuffer
+import com.ridemode.app.diagnostics.DiagCode
+import com.ridemode.app.diagnostics.DiagEvent
+import com.ridemode.app.diagnostics.DiagFileStore
+import com.ridemode.app.diagnostics.DiagSink
+import com.ridemode.app.diagnostics.Outcome
+import com.ridemode.app.diagnostics.Subsystem
+import com.ridemode.app.diagnostics.TeeSink
+import com.ridemode.app.media.AndroidMediaControl
+import com.ridemode.app.notifications.NotificationBridge
+import com.ridemode.app.notifications.RideNotificationListenerService
+import com.ridemode.app.permissions.PermissionChecker
+import com.ridemode.app.phone.AndroidCallControl
+import com.ridemode.app.phone.AndroidContactIndex
+import com.ridemode.app.phone.CallVoiceCapabilityTester
+import com.ridemode.app.phone.PhoneStateMonitor
+import com.ridemode.app.service.RideCoordinator
+import com.ridemode.app.service.RideForegroundService
+import com.ridemode.app.service.ServiceRunMarker
+import com.ridemode.app.settings.RideSettings
+import com.ridemode.app.settings.SettingsRepository
+import com.ridemode.app.speech.VoskSpeechEngine
+import com.ridemode.app.speech.WakeGate
+import com.ridemode.app.state.RideController
+import com.ridemode.app.state.RideEffect
+import com.ridemode.app.state.RideEffectHandler
+import com.ridemode.app.state.RideState
+import com.ridemode.app.state.isRunning
+import com.ridemode.app.tts.AndroidSpeaker
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.stateIn
+import java.io.File
+
+/** Logcat sink: enumerated names only, same content as Diagnostics. */
+private class LogcatSink : DiagSink {
+    override fun record(event: DiagEvent) {
+        Log.i("RideMode", "${event.subsystem} ${event.code} ${event.outcome}")
+    }
+}
+
+/** Manual dependency graph (no DI framework). */
+class AppGraph(
+    val diag: DiagBuffer,
+    val diagSink: DiagSink,
+    val controller: RideController,
+    val settingsRepo: SettingsRepository,
+    val settingsFlow: StateFlow<RideSettings>,
+    val btMonitor: BluetoothAudioMonitor,
+    val wakeGate: WakeGate,
+    val contactIndex: AndroidContactIndex,
+    val listenerComponent: ComponentName,
+    val runMarker: ServiceRunMarker,
+    val coordinator: RideCoordinator,
+    val notificationBridge: NotificationBridge,
+)
+
+class RideApp : Application() {
+    lateinit var graph: AppGraph
+        private set
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    override fun onCreate() {
+        super.onCreate()
+        val buffer = DiagBuffer(500)
+        val fileStore = DiagFileStore(File(filesDir, "diag_ring.log"), maxEvents = 300)
+        buffer.seed(fileStore.loadExisting())
+        val sink = TeeSink(buffer, fileStore, LogcatSink())
+
+        val runMarker = ServiceRunMarker(File(filesDir, "service_running.flag"))
+        if (runMarker.wasRunning()) {
+            // Previous foreground service was killed by the OS (ADR-006).
+            sink.record(DiagEvent(System.currentTimeMillis(), Subsystem.SERVICE, DiagCode.STOPPED_BY_SYSTEM, Outcome.ERROR))
+            runMarker.clear()
+        }
+
+        val settingsRepo = SettingsRepository(this)
+        val settingsFlow = settingsRepo.settings.stateIn(
+            appScope,
+            SharingStarted.Eagerly,
+            RideSettings(),
+        )
+        val listenerComponent = ComponentName(this, RideNotificationListenerService::class.java)
+
+        lateinit var coordinator: RideCoordinator
+        lateinit var controller: RideController
+
+        controller = RideController(
+            handler = RideEffectHandler { effect ->
+                when (effect) {
+                    RideEffect.StartService -> startForegroundService(RideForegroundService.startIntent(this))
+                    is RideEffect.RunShutdown -> coordinator.shutdown()
+                    RideEffect.ShowPermissionHelp -> Unit
+                }
+            },
+            diag = sink,
+        )
+
+        val focusController = AudioFocusController(this, sink)
+        val btMonitor = BluetoothAudioMonitor(this, sink)
+        val earcon = EarconPlayer(sink)
+        val speechEngine = VoskSpeechEngine(this, sink)
+        val wakeGate = WakeGate(
+            engine = speechEngine,
+            earcon = earcon,
+            diag = sink,
+            scope = appScope,
+            onEvent = { ev -> coordinator.onWakeGateEvent(ev) },
+        )
+        val speaker = AndroidSpeaker(
+            context = this,
+            focus = focusController,
+            diag = sink,
+            onCooldownNeeded = { ms -> wakeGate.setTtsSpeaking(false, cooldownMs = ms) },
+        )
+        val contactIndex = AndroidContactIndex(this)
+        val callControl = AndroidCallControl(this, sink)
+        val phoneMonitor = PhoneStateMonitor(this)
+        val capabilityTester = CallVoiceCapabilityTester(settingsRepo, sink, appScope)
+        val mediaControl = AndroidMediaControl(this, listenerComponent, sink)
+
+        coordinator = RideCoordinator(
+            controller = controller,
+            speechEngine = speechEngine,
+            wakeGate = wakeGate,
+            speaker = speaker,
+            btMonitor = btMonitor,
+            phoneMonitor = phoneMonitor,
+            callControl = callControl,
+            contactIndex = contactIndex,
+            capabilityTester = capabilityTester,
+            mediaControl = mediaControl,
+            settingsFlow = settingsFlow,
+            permissionProvider = { PermissionChecker.check(this, listenerComponent) },
+            diag = sink,
+            scope = appScope,
+        )
+
+        val notificationBridge = NotificationBridge(
+            ownPackage = packageName,
+            appLabelResolver = { pkg ->
+                try {
+                    val info = packageManager.getApplicationInfo(pkg, 0)
+                    packageManager.getApplicationLabel(info).toString()
+                } catch (_: Exception) {
+                    pkg
+                }
+            },
+            onSpeakOrHold = { spoken -> coordinator.onNotificationPosted(spoken) },
+            selectedAppsProvider = { settingsFlow.value.selectedNotificationApps },
+            isRideActiveProvider = { controller.state.value.isRunning && controller.state.value !is RideState.Starting },
+        )
+
+        graph = AppGraph(
+            diag = buffer,
+            diagSink = sink,
+            controller = controller,
+            settingsRepo = settingsRepo,
+            settingsFlow = settingsFlow,
+            btMonitor = btMonitor,
+            wakeGate = wakeGate,
+            contactIndex = contactIndex,
+            listenerComponent = listenerComponent,
+            runMarker = runMarker,
+            coordinator = coordinator,
+            notificationBridge = notificationBridge,
+        )
+        sink.record(DiagEvent(System.currentTimeMillis(), Subsystem.APP, DiagCode.APP_CREATED))
+    }
+}
