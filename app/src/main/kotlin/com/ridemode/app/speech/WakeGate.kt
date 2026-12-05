@@ -5,6 +5,9 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import com.ridemode.app.audio.EarconPlayer
 import com.ridemode.app.core.CommandParser
 import com.ridemode.app.core.DuplicateCommandGuard
@@ -58,6 +61,7 @@ class WakeGate(
 ) {
     private val epoch = AtomicLong(0L)
     private val vad = EnergyVad()
+    private val highPass = HighPassFilter()
     private val dupGuard = DuplicateCommandGuard(now = now)
 
     private var captureJob: Job? = null
@@ -190,6 +194,16 @@ class WakeGate(
             return false
         }
 
+        val ns = if (NoiseSuppressor.isAvailable()) {
+            try { NoiseSuppressor.create(record.audioSessionId)?.apply { enabled = true } } catch (_: Exception) { null }
+        } else null
+        val aec = if (AcousticEchoCanceler.isAvailable()) {
+            try { AcousticEchoCanceler.create(record.audioSessionId)?.apply { enabled = true } } catch (_: Exception) { null }
+        } else null
+        val agc = if (AutomaticGainControl.isAvailable()) {
+            try { AutomaticGainControl.create(record.audioSessionId)?.apply { enabled = true } } catch (_: Exception) { null }
+        } else null
+
         val frame = ShortArray(1600) // 100 ms chunks at 16 kHz
         return try {
             record.startRecording()
@@ -202,6 +216,9 @@ class WakeGate(
                 if (samplePeakTap) {
                     onEvent(WakeGateEvent.MicSampleAmplitude(vad.peakAmplitude(frame, read)))
                 }
+
+                // Strip low-frequency wind/engine rumble before VAD and Vosk.
+                highPass.processInPlace(frame, read)
 
                 val currentMs = now()
                 if (ttsSpeaking || currentMs < cooldownUntilMs) {
@@ -243,6 +260,10 @@ class WakeGate(
         } catch (_: Exception) {
             false
         } finally {
+            try { ns?.release() } catch (_: Exception) { }
+            try { aec?.release() } catch (_: Exception) { }
+            try { agc?.release() } catch (_: Exception) { }
+            highPass.reset()
             try { record.stop() } catch (_: Exception) { }
             try { record.release() } catch (_: Exception) { }
         }
