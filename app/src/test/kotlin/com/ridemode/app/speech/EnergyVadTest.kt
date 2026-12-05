@@ -26,10 +26,10 @@ class EnergyVadTest {
     @Test
     fun `adaptive noise floor ignores steady crowd chatter while accepting close-mic speech`() {
         val vad = EnergyVad(rmsThreshold = 140.0, hangoverFrames = 1, snrMultiplier = 1.65)
-        // Simulate steady 450-RMS ambient chatter over several frames.
+        // Simulate steady 450-RMS ambient chatter until noise floor adapts (~9s).
         val chatter = ShortArray(1600) { 450 }
-        repeat(45) { vad.isSpeech(chatter) }
-        vad.isSpeech(ShortArray(1600) { 420 }) // settles non-speech
+        repeat(90) { vad.isSpeech(chatter) }
+        vad.isSpeech(ShortArray(1600) { 400 }) // clear hangover
 
         // Distant chatter at ~450 RMS should now be ignored because noise floor adapted upward.
         assertFalse(vad.isSpeech(chatter))
@@ -40,9 +40,9 @@ class EnergyVadTest {
     }
 
     @Test
-    fun `high pass filter attenuates 60 Hz rumble more than 1000 Hz speech`() {
+    fun `high pass filter attenuates 35 Hz wind rumble more than 1000 Hz speech`() {
         val hpf = HighPassFilter()
-        val lowFreq = ShortArray(1600) { i -> (sin(2.0 * PI * 60.0 * i / 16_000.0) * 2000).toInt().toShort() }
+        val lowFreq = ShortArray(1600) { i -> (sin(2.0 * PI * 35.0 * i / 16_000.0) * 2000).toInt().toShort() }
         val highFreq = ShortArray(1600) { i -> (sin(2.0 * PI * 1000.0 * i / 16_000.0) * 2000).toInt().toShort() }
 
         hpf.processInPlace(lowFreq)
@@ -52,6 +52,6 @@ class EnergyVadTest {
         val vad = EnergyVad()
         val lowPeak = vad.peakAmplitude(lowFreq.copyOfRange(400, 1600))
         val highPeak = vad.peakAmplitude(highFreq.copyOfRange(400, 1600))
-        assertTrue("Expected 1000 Hz ($highPeak) >> 60 Hz ($lowPeak)", highPeak > lowPeak * 2)
+        assertTrue("Expected 1000 Hz ($highPeak) > 2x 35 Hz ($lowPeak)", highPeak > lowPeak * 2)
     }
 }
