@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -37,6 +38,7 @@ fun OnboardingScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(RideColors.Background)
+            .systemBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -94,7 +96,7 @@ fun OnboardingScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(56.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = RideColors.GreenStart, contentColor = Color.Black),
+            colors = ButtonDefaults.buttonColors(containerColor = RideColors.BlueStart, contentColor = Color.White),
             shape = RoundedCornerShape(14.dp),
         ) {
             Text("Continue to Ride Mode", fontSize = 16.sp, fontWeight = FontWeight.Bold)
@@ -121,7 +123,7 @@ private fun SetupCard(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = RideColors.TextPrimary)
-            Text("Status: $status", fontSize = 13.sp, color = if (ok) RideColors.GreenStart else RideColors.AmberWait)
+            Text("Status: $status", fontSize = 13.sp, color = if (ok) RideColors.GreenOk else RideColors.AmberWait)
             Text(body, fontSize = 13.sp, color = RideColors.TextSecondary)
             Button(
                 onClick = onClick,

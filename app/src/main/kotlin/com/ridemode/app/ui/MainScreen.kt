@@ -12,6 +12,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,12 +31,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -56,36 +60,37 @@ fun MainScreen(
     onOpenDiagnostics: () -> Unit,
     onOpenOnboarding: () -> Unit,
 ) {
+    var showCommandsHelp by remember { mutableStateOf(false) }
+
     val running = state.isRunning
     val accentColor = when {
         state is RideState.Fault -> RideColors.RedStop
         state is RideState.WaitingForEarbuds -> RideColors.AmberWait
-        state is RideState.InCall -> RideColors.BlueAccent
-        running -> RideColors.GreenStart
-        else -> RideColors.BlueAccent
+        running -> RideColors.BlueAccent
+        else -> RideColors.BlueStart
     }
     val buttonColor = when {
         state is RideState.Fault -> RideColors.AmberWait
         running -> RideColors.RedStop
-        else -> RideColors.GreenStart
+        else -> RideColors.BlueStart
     }
     val buttonLabel = if (running) "ENGINE\nSTOP" else "ENGINE\nSTART"
 
     val statusLine = when (state) {
-        RideState.Off -> "STANDBY · CORE OFFLINE"
-        RideState.Starting -> "IGNITION · LOADING VOICE CORE..."
-        RideState.Listening -> "ACTIVE · LISTENING FOR \"RIDE\""
-        is RideState.ResponseWindow -> "AWAITING RESPONSE (${state.kind.name.replace('_', ' ')})"
-        is RideState.InCall -> "IN CALL · VOICE ASSISTANT MUTED"
-        RideState.WaitingForEarbuds -> "PAUSED · WAITING FOR EARBUDS"
-        is RideState.Stopping -> "SHUTDOWN · RELEASING AUDIO..."
-        is RideState.Fault -> "FAULT · ${state.reason}"
+        RideState.Off -> "Ready to ride"
+        RideState.Starting -> "Starting..."
+        RideState.Listening -> "Listening"
+        is RideState.ResponseWindow -> "Listening for answer..."
+        is RideState.InCall -> "In call (muted)"
+        RideState.WaitingForEarbuds -> "Waiting for earbuds"
+        RideState.Stopping -> "Stopping..."
+        is RideState.Fault -> "Issue: ${state.reason}"
     }
 
-    val infiniteTransition = rememberInfiniteTransition(label = "corePulse")
+    val infiniteTransition = rememberInfiniteTransition(label = "ringPulse")
     val pulse by infiniteTransition.animateFloat(
-        initialValue = 0.88f,
-        targetValue = 1.08f,
+        initialValue = 0.90f,
+        targetValue = 1.06f,
         animationSpec = infiniteRepeatable(
             animation = tween(1400, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse,
@@ -93,157 +98,185 @@ fun MainScreen(
         label = "pulse",
     )
 
+    if (showCommandsHelp) {
+        CommandsHelpDialog(onDismiss = { showCommandsHelp = false })
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
-                    colors = listOf(Color(0xFF0B101B), RideColors.Background, Color(0xFF05070B)),
+                    colors = listOf(Color(0xFF0D1326), RideColors.Background, Color(0xFF07080D)),
                 ),
             )
-            .padding(horizontal = 22.dp, vertical = 20.dp),
+            .systemBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween,
     ) {
-        // Robotic HUD Header
-        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-            Spacer(Modifier.height(8.dp))
+        // Header with natural title + small "?" commands button
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Spacer(Modifier.size(40.dp))
             Text(
-                text = "RIDE // AI CO-PILOT",
-                fontSize = 15.sp,
-                fontFamily = FontFamily.Monospace,
+                text = "Ride Mode",
+                fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
-                color = RideColors.BlueAccent,
-                letterSpacing = 3.sp,
+                color = RideColors.TextPrimary,
             )
-            Spacer(Modifier.height(14.dp))
-            Surface(
-                color = RideColors.Surface,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
-                modifier = Modifier.fillMaxWidth(),
+            OutlinedButton(
+                onClick = { showCommandsHelp = true },
+                shape = CircleShape,
+                border = BorderStroke(1.dp, RideColors.BlueAccent.copy(alpha = 0.65f)),
+                contentPadding = PaddingValues(0.dp),
+                modifier = Modifier.size(40.dp),
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .background(accentColor, CircleShape),
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = statusLine,
-                        fontSize = 14.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
-                        color = RideColors.TextPrimary,
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                TelemetryChip(
-                    label = "MIC",
-                    value = route.inputLabel,
-                    modifier = Modifier.weight(1f),
-                )
-                TelemetryChip(
-                    label = "AUDIO",
-                    value = if (route.earbudsConnected) "R50i LINKED" else "NO EARBUDS",
-                    modifier = Modifier.weight(1f),
-                )
-            }
-
-            if (!permissions.essentialGranted) {
-                Spacer(Modifier.height(10.dp))
-                OutlinedButton(
-                    onClick = onOpenOnboarding,
-                    border = BorderStroke(1.dp, RideColors.AmberWait),
-                ) {
-                    Text("Permissions needed — Open Setup", color = RideColors.AmberWait)
-                }
-            }
-
-            if (callVoiceCapability == CallVoiceCapability.UNSUPPORTED) {
-                Spacer(Modifier.height(8.dp))
                 Text(
-                    text = "End call by voice is not supported on this device",
-                    color = RideColors.AmberWait,
-                    fontSize = 12.sp,
-                    textAlign = TextAlign.Center,
+                    text = "?",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = RideColors.BlueAccent,
                 )
             }
         }
 
-        // Reactor / Engine Core Button with animated concentric rings
+        Spacer(Modifier.height(14.dp))
+
+        Surface(
+            color = RideColors.Surface,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .background(accentColor, CircleShape),
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = statusLine,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = RideColors.TextPrimary,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            InfoChip(
+                label = "Mic",
+                value = route.inputLabel,
+                modifier = Modifier.weight(1f),
+            )
+            InfoChip(
+                label = "Earbuds",
+                value = if (route.earbudsConnected) "Connected" else "Disconnected",
+                modifier = Modifier.weight(1f),
+            )
+        }
+
+        if (!permissions.essentialGranted) {
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = onOpenOnboarding,
+                border = BorderStroke(1.dp, RideColors.AmberWait),
+            ) {
+                Text("Permissions needed — Open Setup", color = RideColors.AmberWait)
+            }
+        }
+
+        if (callVoiceCapability == CallVoiceCapability.UNSUPPORTED) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "End call by voice is not supported on this device",
+                color = RideColors.RedStop,
+                fontSize = 12.sp,
+                textAlign = TextAlign.Center,
+            )
+        }
+
+        // Center ENGINE START / STOP button scaled to always fit safely inside viewport
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.size(280.dp),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
         ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val radiusBase = size.minDimension / 2f
-                val ringScale = if (running) pulse else 0.94f
-                drawCircle(
-                    color = accentColor.copy(alpha = if (running) 0.22f else 0.10f),
-                    radius = radiusBase * ringScale,
-                    style = Stroke(width = 3f),
-                )
-                drawCircle(
-                    color = accentColor.copy(alpha = if (running) 0.40f else 0.18f),
-                    radius = radiusBase * 0.87f,
-                    style = Stroke(width = 2f),
-                )
-            }
-
-            Button(
-                onClick = onEngineToggle,
-                shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = buttonColor,
-                    contentColor = Color.Black,
-                ),
-                border = BorderStroke(3.dp, Color.White.copy(alpha = 0.25f)),
-                modifier = Modifier.size(210.dp),
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.size(248.dp),
             ) {
-                Text(
-                    text = buttonLabel,
-                    fontSize = 27.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    textAlign = TextAlign.Center,
-                    lineHeight = 33.sp,
-                    letterSpacing = 1.sp,
-                )
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val radiusBase = size.minDimension / 2f
+                    val ringScale = if (running) pulse else 0.94f
+                    drawCircle(
+                        color = buttonColor.copy(alpha = if (running) 0.28f else 0.16f),
+                        radius = radiusBase * ringScale,
+                        style = Stroke(width = 3f),
+                    )
+                    drawCircle(
+                        color = RideColors.BlueAccent.copy(alpha = if (running) 0.35f else 0.20f),
+                        radius = radiusBase * 0.87f,
+                        style = Stroke(width = 2f),
+                    )
+                }
+
+                Button(
+                    onClick = onEngineToggle,
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = buttonColor,
+                        contentColor = Color.White,
+                    ),
+                    border = BorderStroke(2.dp, Color.White.copy(alpha = 0.25f)),
+                    modifier = Modifier.size(196.dp),
+                ) {
+                    Text(
+                        text = buttonLabel,
+                        fontSize = 25.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        textAlign = TextAlign.Center,
+                        lineHeight = 31.sp,
+                    )
+                }
             }
         }
 
-        // Bottom HUD Controls
+        // Bottom controls
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             OutlinedButton(
                 onClick = onOpenSettings,
-                border = BorderStroke(1.dp, RideColors.BorderGlow),
+                border = BorderStroke(1.dp, RideColors.BlueStart.copy(alpha = 0.6f)),
                 modifier = Modifier
                     .weight(1f)
-                    .height(58.dp),
+                    .height(54.dp),
                 shape = RoundedCornerShape(14.dp),
             ) {
                 Text("Settings", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = RideColors.TextPrimary)
             }
             OutlinedButton(
                 onClick = onOpenDiagnostics,
-                border = BorderStroke(1.dp, RideColors.BorderGlow),
+                border = BorderStroke(1.dp, RideColors.RedStop.copy(alpha = 0.6f)),
                 modifier = Modifier
                     .weight(1f)
-                    .height(58.dp),
+                    .height(54.dp),
                 shape = RoundedCornerShape(14.dp),
             ) {
                 Text("Diagnostics", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = RideColors.TextPrimary)
@@ -253,24 +286,23 @@ fun MainScreen(
 }
 
 @Composable
-private fun TelemetryChip(label: String, value: String, modifier: Modifier = Modifier) {
+private fun InfoChip(label: String, value: String, modifier: Modifier = Modifier) {
     Surface(
         color = RideColors.Surface,
         shape = RoundedCornerShape(10.dp),
         border = BorderStroke(1.dp, RideColors.BorderGlow),
         modifier = modifier,
     ) {
-        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
             Text(
                 text = label,
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
                 color = RideColors.BlueAccent,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.SemiBold,
             )
             Text(
                 text = value,
-                fontSize = 12.sp,
+                fontSize = 13.sp,
                 color = RideColors.TextSecondary,
                 maxLines = 1,
             )

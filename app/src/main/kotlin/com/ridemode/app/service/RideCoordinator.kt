@@ -39,12 +39,14 @@ import com.ridemode.app.state.WindowKind
 import com.ridemode.app.state.isRunning
 import com.ridemode.app.tts.Speaker
 import com.ridemode.app.tts.SpeechPriority
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Coordinates all runtime subsystems while the foreground service is active.
@@ -80,8 +82,10 @@ class RideCoordinator(
     private var windowTimeoutJob: Job? = null
     private var contactsCache: List<ContactEntry> = emptyList()
     private var activeListening = false
+    @Volatile private var shuttingDown = false
 
     fun startSession() {
+        shuttingDown = false
         val settings = settingsFlow.value
         val earbudsPresent = btMonitor.start { connected ->
             speaker.setEarbudsConnected(connected)
@@ -142,6 +146,8 @@ class RideCoordinator(
     }
 
     fun shutdown() {
+        if (shuttingDown) return
+        shuttingDown = true
         windowTimeoutJob?.cancel()
         windowTimeoutJob = null
         pendingOp = null
@@ -150,9 +156,26 @@ class RideCoordinator(
         mediaControl.pauseForShutdown(permissionProvider().notificationListenerEnabled)
         wakeGate.stopListening()
         phoneMonitor.stop()
-        btMonitor.stop()
-        speaker.stopAll()
-        controller.dispatch(RideEvent.ShutdownComplete)
+
+        val earbudsOn = btMonitor.isEarbudsConnected()
+        if (!earbudsOn || controller.state.value is RideState.Fault) {
+            btMonitor.stop()
+            speaker.stopAll()
+            controller.dispatch(RideEvent.ShutdownComplete)
+            return
+        }
+
+        // Say "Goodbye Amin" via earbuds, then release audio & complete shutdown.
+        scope.launch {
+            val spoken = CompletableDeferred<Unit>()
+            speaker.speak("Goodbye Amin", SpeechPriority.COMMAND_REPLY) {
+                spoken.complete(Unit)
+            }
+            withTimeoutOrNull(1_800L) { spoken.await() }
+            btMonitor.stop()
+            speaker.stopAll()
+            controller.dispatch(RideEvent.ShutdownComplete)
+        }
     }
 
     fun onWakeGateEvent(event: WakeGateEvent) {
