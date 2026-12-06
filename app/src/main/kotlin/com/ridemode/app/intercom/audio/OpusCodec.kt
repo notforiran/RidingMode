@@ -1,8 +1,8 @@
 package com.ridemode.app.intercom.audio
 
-import org.concentus.OpusApplication
-import org.concentus.OpusDecoder
-import org.concentus.OpusEncoder
+import io.github.jaredmdobson.concentus.OpusApplication
+import io.github.jaredmdobson.concentus.OpusDecoder
+import io.github.jaredmdobson.concentus.OpusEncoder
 
 interface VoiceCodec {
     fun encode(pcm: ShortArray): ByteArray
