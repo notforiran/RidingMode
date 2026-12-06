@@ -272,5 +272,16 @@ class AndroidSpeaker(
         } else {
             pumpNext()
         }
+        // If Samsung/Android TTS service died overnight (watchdog fired), re-bind automatically.
+        if (outcome == Outcome.ERROR && finished != null) {
+            val oldEngine = synchronized(lock) {
+                val e = tts
+                tts = null
+                e
+            }
+            try { oldEngine?.shutdown() } catch (_: Exception) { }
+            _health.value = TtsHealth.UNINITIALIZED
+            initialize()
+        }
     }
 }

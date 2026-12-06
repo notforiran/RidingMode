@@ -68,14 +68,20 @@ class WakeGate(
     private var captureJob: Job? = null
     @Volatile private var cooldownUntilMs: Long = 0L
     @Volatile private var ttsMuteUntilMs: Long = 0L
-    @Volatile private var postWakeUntilMs: Long = 0L
+    @Volatile private var awakeUntilMs: Long = 0L
     @Volatile private var activeWindow: WindowKind? = null
     @Volatile private var includeEndCall: Boolean = false
     @Volatile private var earconPlayedForUtterance: Boolean = false
     @Volatile private var samplePeakTap: Boolean = false
     @Volatile private var knownContactTokens: Set<String> = emptySet()
+    private var hearingStartedAtMs: Long = 0L
     private var lastPartialCmdId: String? = null
     private var partialStableHits: Int = 0
+
+    companion object {
+        private const val AWAKE_WINDOW_MS = 8_000L
+        private const val MAX_STALE_HEARING_MS = 4_500L
+    }
 
     private val _phase = MutableStateFlow(SpeechCyclePhase.IDLE)
     val phase: StateFlow<SpeechCyclePhase> = _phase.asStateFlow()
@@ -142,8 +148,10 @@ class WakeGate(
         epoch.incrementAndGet()
         captureJob?.cancel()
         captureJob = null
-        postWakeUntilMs = 0L
+        awakeUntilMs = 0L
         ttsMuteUntilMs = 0L
+        hearingStartedAtMs = 0L
+        earconPlayedForUtterance = false
         _phase.value = SpeechCyclePhase.IDLE
         vad.reset()
     }
@@ -228,14 +236,40 @@ class WakeGate(
                 highPass.processInPlace(frame, read)
 
                 val currentMs = now()
+
+                // 8-second awake timeout: if no command followed "Ride", exit awake state cleanly
+                // and reset the recognizer so the next "Ride" is heard immediately.
+                if (awakeUntilMs > 0L && currentMs >= awakeUntilMs) {
+                    awakeUntilMs = 0L
+                    earconPlayedForUtterance = false
+                    lastPartialCmdId = null
+                    partialStableHits = 0
+                    hearingStartedAtMs = 0L
+                    engine.reset()
+                    vad.reset()
+                    _phase.value = SpeechCyclePhase.ARMED
+                }
+
                 if (currentMs < ttsMuteUntilMs || currentMs < cooldownUntilMs) {
                     _phase.value = SpeechCyclePhase.COOLDOWN
                     continue
                 }
 
                 if (!vad.isSpeech(frame, read)) {
+                    hearingStartedAtMs = 0L
                     _phase.value = SpeechCyclePhase.ARMED
                     continue
+                }
+
+                if (hearingStartedAtMs == 0L) {
+                    hearingStartedAtMs = currentMs
+                } else if (awakeUntilMs == 0L && activeWindow == null && (currentMs - hearingStartedAtMs) > MAX_STALE_HEARING_MS) {
+                    // Prevent continuous road/music noise from jamming Vosk's partial buffer.
+                    hearingStartedAtMs = currentMs
+                    earconPlayedForUtterance = false
+                    lastPartialCmdId = null
+                    partialStableHits = 0
+                    engine.reset()
                 }
 
                 _phase.value = SpeechCyclePhase.HEARING
@@ -244,6 +278,7 @@ class WakeGate(
                     if (checkPartialEarlyDispatch(myEpoch, now())) {
                         engine.reset()
                         vad.reset()
+                        hearingStartedAtMs = 0L
                         earconPlayedForUtterance = false
                         lastPartialCmdId = null
                         partialStableHits = 0
@@ -254,6 +289,7 @@ class WakeGate(
                     }
                 } else {
                     val hyp = engine.finalResult()
+                    hearingStartedAtMs = 0L
                     earconPlayedForUtterance = false
                     lastPartialCmdId = null
                     partialStableHits = 0
@@ -307,7 +343,7 @@ class WakeGate(
             partialText = partialText,
             includeEndCall = includeEndCall,
             knownContactTokens = knownContactTokens,
-            allowWithoutWake = currentMs <= postWakeUntilMs,
+            allowWithoutWake = currentMs <= awakeUntilMs,
         )
         if (cmd == null) {
             lastPartialCmdId = null
@@ -323,7 +359,7 @@ class WakeGate(
         if (partialStableHits < 2) return false
         if (!dupGuard.shouldAccept(cmd.id)) return false
 
-        postWakeUntilMs = 0L
+        awakeUntilMs = 0L
         _lastLatencyMs.value = 0L
         diag.record(DiagEvent(currentMs, Subsystem.SPEECH, DiagCode.SPEECH_COMMAND_ACCEPTED, Outcome.OK, 0L))
         onEvent(WakeGateEvent.CommandRecognized(cmd, 0L))
@@ -335,7 +371,8 @@ class WakeGate(
         val partial = engine.partialResult()?.text?.lowercase() ?: return
         if (partial == "ride" || partial.startsWith("ride ")) {
             earconPlayedForUtterance = true
-            postWakeUntilMs = now() + 6_000L
+            awakeUntilMs = now() + AWAKE_WINDOW_MS
+            cooldownUntilMs = now() + 180L
             _wakeCount.value = _wakeCount.value + 1
             diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_WAKE_DETECTED))
             earcon.playWakeChime()
@@ -358,10 +395,10 @@ class WakeGate(
             return
         }
 
-        val allowWithoutWake = now() <= postWakeUntilMs
+        val allowWithoutWake = now() <= awakeUntilMs
         when (val res = CommandParser.parseListening(hyp, includeEndCall = includeEndCall, allowWithoutWake = allowWithoutWake)) {
             is ParseResult.Matched -> {
-                postWakeUntilMs = 0L
+                awakeUntilMs = 0L
                 if (!dupGuard.shouldAccept(res.command.id)) {
                     diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_DUPLICATE_IGNORED, Outcome.REJECTED))
                     return
@@ -372,8 +409,8 @@ class WakeGate(
                 onEvent(WakeGateEvent.CommandRecognized(res.command, latency))
             }
             ParseResult.WakeOnly -> {
-                // User said "Ride" and paused after hearing the chime: allow 6s for the follow-up command.
-                postWakeUntilMs = now() + 6_000L
+                // User said "Ride" and paused after hearing the chime: allow 8s for the follow-up command.
+                awakeUntilMs = now() + AWAKE_WINDOW_MS
                 _wakeCount.value = _wakeCount.value + 1
                 diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_WAKE_DETECTED))
                 if (!earconPlayedForUtterance) earcon.playWakeChime()

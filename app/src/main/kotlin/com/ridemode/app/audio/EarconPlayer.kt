@@ -93,18 +93,16 @@ class EarconPlayer(
 
     private fun synthesizeChime(): ShortArray {
         val sampleRate = 16_000
-        val totalSamples = (sampleRate * 0.085).toInt()
+        val totalSamples = (sampleRate * 0.11).toInt()
         val out = ShortArray(totalSamples)
         val half = totalSamples / 2
         for (i in 0 until totalSamples) {
-            val freq = if (i < half) 880.0 else 1174.66
-            val env = when {
-                i < 160 -> i / 160.0
-                i > totalSamples - 240 -> (totalSamples - i) / 240.0
-                else -> 1.0
-            }
-            val s = sin(2.0 * PI * freq * i / sampleRate) * env * 0.25 * Short.MAX_VALUE
-            out[i] = s.toInt().toShort()
+            val freq = if (i < half) 587.33 else 880.0
+            // Smooth raised-cosine envelope for a soft, click-free yet clearly audible tone.
+            val norm = i.toDouble() / totalSamples
+            val env = 0.5 * (1.0 - kotlin.math.cos(2.0 * PI * norm))
+            val s = sin(2.0 * PI * freq * i / sampleRate) * env * 0.48 * Short.MAX_VALUE
+            out[i] = s.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
         }
         return out
     }
