@@ -10,6 +10,7 @@ vosk = "0.3.75"
 jna = "5.18.1"
 nearby = "19.3.0"
 concentus = "1.0.2"
+fragment = "1.8.6"
 junit = "4.13.2"
 
 [libraries]
@@ -27,6 +28,7 @@ vosk-android = { module = "com.alphacephei:vosk-android", version.ref = "vosk" }
 jna = { module = "net.java.dev.jna:jna", version.ref = "jna" }
 play-services-nearby = { module = "com.google.android.gms:play-services-nearby", version.ref = "nearby" }
 concentus = { module = "io.github.jaredmdobson:concentus", version.ref = "concentus" }
+androidx-fragment = { module = "androidx.fragment:fragment", version.ref = "fragment" }
 junit = { module = "junit:junit", version.ref = "junit" }
 
 [plugins]

@@ -79,6 +79,7 @@ dependencies {
 
     implementation(libs.play.services.nearby)
     implementation(libs.concentus)
+    implementation(libs.androidx.fragment)
 
     testImplementation(libs.junit)
 }
