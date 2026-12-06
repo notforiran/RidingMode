@@ -462,6 +462,7 @@ class IntercomController(
                 val existing = activeReconnectAttempt
                 if (!isIncomingConnection && existing != null && existing.endpointId == endpointId) {
                     existing.authBind = authBind.copyOf()
+                    linkStateMachine.onTransportConnected()
                     transport?.acceptConnection(endpointId)
                 } else if (isIncomingConnection && existing == null && activeEndpointId == null) {
                     val rec = PairingCrypto.decodeEndpointInfo(endpointInfo) as? EndpointAdvertisingPayload.Reconnect
@@ -478,6 +479,7 @@ class IntercomController(
                         authBind = authBind.copyOf(),
                     )
                     activeReconnectAttempt = respAttempt
+                    linkStateMachine.onTransportConnected()
                     startReconnectAuthWatchdog(endpointId)
                     transport?.acceptConnection(endpointId)
                 } else {
@@ -530,7 +532,6 @@ class IntercomController(
                 handleSessionLinkDown()
                 return
             }
-            linkStateMachine.onTransportConnected()
             if (!rec.isInitiator) {
                 val store = pairStore ?: return
                 val challenge = ControlMessage.HelloChallenge(
