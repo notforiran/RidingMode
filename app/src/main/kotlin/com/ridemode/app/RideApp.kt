@@ -202,12 +202,16 @@ class RideApp : Application() {
         val intercomLog = IntercomLog(sink)
         val intercomRouteManager = AudioRouteManager(this, intercomLog)
         val loopbackTester = LoopbackTester(intercomRouteManager, intercomLog, appScope)
+        val pairStore = com.ridemode.app.intercom.security.PairStore(this)
+        val nearbyTransport = com.ridemode.app.intercom.net.NearbyTransport(this)
         val intercomController = IntercomController(
             log = intercomLog,
             scope = appScope,
             preconditionsProvider = { IntercomPermissions.check(this) },
             startForegroundService = { startForegroundService(IntercomService.startIntent(this)) },
             loopbackTester = loopbackTester,
+            pairStore = pairStore,
+            transport = nearbyTransport,
         )
 
         graph = AppGraph(

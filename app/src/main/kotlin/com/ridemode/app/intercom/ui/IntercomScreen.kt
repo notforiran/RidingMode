@@ -26,6 +26,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -60,6 +61,12 @@ fun IntercomScreen(
     var selectedRiderForPair by remember { mutableStateOf<VisibleRider?>(null) }
     var debugTaps by remember { mutableStateOf(0) }
 
+    LaunchedEffect(st.mode) {
+        if (st.mode != IntercomMode.FINDING && st.mode != IntercomMode.AUTHENTICATING) {
+            selectedRiderForPair = null
+        }
+    }
+
     if (showVisiblePasswordDialog) {
         SetVisibilityPasswordDialog(
             onDismiss = { showVisiblePasswordDialog = false },
@@ -75,7 +82,10 @@ fun IntercomScreen(
             riderName = target.displayName,
             feedback = st.authFeedback,
             verifying = st.mode == IntercomMode.AUTHENTICATING,
-            onDismiss = { selectedRiderForPair = null },
+            onDismiss = {
+                selectedRiderForPair = null
+                viewModel.clearAuthFeedback()
+            },
             onConnect = { pw -> viewModel.pairWithRider(target.endpointId, pw) },
         )
     }
@@ -151,7 +161,10 @@ fun IntercomScreen(
             )
             st.mode == IntercomMode.FINDING || st.mode == IntercomMode.AUTHENTICATING -> FindingView(
                 riders = st.visibleRiders,
-                onSelect = { selectedRiderForPair = it },
+                onSelect = {
+                    viewModel.clearAuthFeedback()
+                    selectedRiderForPair = it
+                },
                 onStop = { viewModel.stopFinding() },
             )
             else -> IdleView(
@@ -233,6 +246,9 @@ private fun IdleView(
 
     Surface(color = RideColors.Surface, shape = RoundedCornerShape(14.dp)) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            state.authFeedback?.let { msg ->
+                Text(msg, fontSize = 13.sp, color = RideColors.BlueAccent, fontWeight = FontWeight.Medium)
+            }
             Text("Paired riders", fontWeight = FontWeight.SemiBold, color = RideColors.TextPrimary)
             if (state.pairedRiders.isEmpty()) {
                 Text("No paired riders yet.", fontSize = 13.sp, color = RideColors.TextSecondary)

@@ -9,6 +9,7 @@ class IntercomViewModel(private val controller: IntercomController) {
     val state: StateFlow<IntercomState> = controller.state
 
     fun setDisplayName(name: String) = controller.setDisplayName(name)
+    fun clearAuthFeedback() = controller.clearAuthFeedback()
     fun startVisible(password: String) = controller.startVisible(password)
     fun stopVisible() = controller.stopVisible()
     fun startFinding() = controller.startFinding()
