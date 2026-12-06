@@ -14,7 +14,7 @@ import com.ridemode.app.intercom.net.RejectReason
 import com.ridemode.app.intercom.net.TransportListener
 import com.ridemode.app.intercom.permissions.IntercomPreconditions
 import com.ridemode.app.intercom.security.EndpointAdvertisingPayload
-import com.ridemode.app.intercom.security.PairStore
+import com.ridemode.app.intercom.security.IntercomPairRepository
 import com.ridemode.app.intercom.security.PairingCrypto
 import com.ridemode.app.intercom.security.StoredPairedRider
 import java.io.InputStream
@@ -40,7 +40,7 @@ class IntercomController(
     private val preconditionsProvider: () -> IntercomPreconditions,
     private val startForegroundService: () -> Unit,
     private val loopbackTester: LoopbackTester? = null,
-    private val pairStore: PairStore? = null,
+    private val pairStore: IntercomPairRepository? = null,
     private val transport: IntercomTransport? = null,
     private val audioPipeline: StreamAudioPipeline? = null,
     private val nowMonoMs: () -> Long = { SystemClock.elapsedRealtime() },
@@ -61,6 +61,7 @@ class IntercomController(
     private var joinerTimeoutJob: Job? = null
     private var sessionSetupJob: Job? = null
     private var reconnectJob: Job? = null
+    private var reconnectAuthTimeoutJob: Job? = null
     private var supervisionJob: Job? = null
     private var toneArbiterJob: Job? = null
 
@@ -320,6 +321,8 @@ class IntercomController(
         sessionSetupJob = null
         reconnectJob?.cancel()
         reconnectJob = null
+        reconnectAuthTimeoutJob?.cancel()
+        reconnectAuthTimeoutJob = null
         supervisionJob?.cancel()
         supervisionJob = null
         toneArbiterJob?.cancel()
@@ -404,6 +407,7 @@ class IntercomController(
             )
             transport?.stopDiscovery()
             val myTokenInfo = PairingCrypto.encodeReconnectEndpointInfo(matchedPeer.pairKey)
+            startReconnectAuthWatchdog(endpointId)
             transport?.requestConnection(myTokenInfo, endpointId) { ok ->
                 if (!ok && activeReconnectAttempt?.endpointId == endpointId) {
                     handleSessionLinkDown()
@@ -474,6 +478,7 @@ class IntercomController(
                         authBind = authBind.copyOf(),
                     )
                     activeReconnectAttempt = respAttempt
+                    startReconnectAuthWatchdog(endpointId)
                     transport?.acceptConnection(endpointId)
                 } else {
                     transport?.rejectConnection(endpointId)
@@ -691,6 +696,8 @@ class IntercomController(
     }
 
     private fun startSupervisionAndStreams(endpointId: String) {
+        reconnectAuthTimeoutJob?.cancel()
+        reconnectAuthTimeoutJob = null
         activeEndpointId = endpointId
         supervisionJob?.cancel()
         audioPipeline?.setMuted(_state.value.isMuted)
@@ -726,6 +733,8 @@ class IntercomController(
 
     private fun handleSessionLinkDown() {
         if (!isSessionRunning) return
+        reconnectAuthTimeoutJob?.cancel()
+        reconnectAuthTimeoutJob = null
         supervisionJob?.cancel()
         supervisionJob = null
         activeEndpointId = null
@@ -745,6 +754,17 @@ class IntercomController(
             )
         }
         scheduleReconnectSearch(immediate = false)
+    }
+
+    private fun startReconnectAuthWatchdog(endpointId: String) {
+        reconnectAuthTimeoutJob?.cancel()
+        reconnectAuthTimeoutJob = scope.launch {
+            delay(10_000L)
+            if (isSessionRunning && activeEndpointId == null && activeReconnectAttempt?.endpointId == endpointId) {
+                log.event(DiagCode.INTERCOM_RECONNECT_ATTEMPT, Outcome.REJECTED)
+                handleSessionLinkDown()
+            }
+        }
     }
 
     private fun scheduleReconnectSearch(immediate: Boolean) {

@@ -42,12 +42,24 @@ data class StoredPairedRider(
     }
 }
 
+interface IntercomPairRepository {
+    fun deviceIdHex(): String
+    fun deviceIdBytes(): ByteArray
+    fun displayName(): String
+    fun setDisplayName(name: String)
+    fun listRiders(): List<PairedRider>
+    fun allStoredRiders(): List<StoredPairedRider>
+    fun getRider(peerIdHex: String): StoredPairedRider?
+    fun saveRider(peerIdHex: String, peerName: String, pairKey: ByteArray, pairedAtMs: Long)
+    fun forgetRider(peerIdHex: String)
+}
+
 /**
  * Encrypted persistent store for local Intercom identity ([deviceIdHex], [displayName]) and paired
  * riders' permanent keys. Uses an AndroidKeyStore AES-256-GCM key over an app-private file and
  * never depends on deprecated Jetpack security libraries or stores plaintext passwords.
  */
-class PairStore(context: Context) {
+class PairStore(context: Context) : IntercomPairRepository {
     private val appContext = context.applicationContext
     private val lock = Any()
     private val storeFile = File(appContext.filesDir, FILE_NAME)
@@ -55,13 +67,13 @@ class PairStore(context: Context) {
 
     private var cached: StorePayload = loadOrCreateLocked()
 
-    fun deviceIdHex(): String = synchronized(lock) { cached.deviceIdHex }
+    override fun deviceIdHex(): String = synchronized(lock) { cached.deviceIdHex }
 
-    fun deviceIdBytes(): ByteArray = synchronized(lock) { PairingCrypto.hexToBytes(cached.deviceIdHex) }
+    override fun deviceIdBytes(): ByteArray = synchronized(lock) { PairingCrypto.hexToBytes(cached.deviceIdHex) }
 
-    fun displayName(): String = synchronized(lock) { cached.displayName }
+    override fun displayName(): String = synchronized(lock) { cached.displayName }
 
-    fun setDisplayName(name: String) {
+    override fun setDisplayName(name: String) {
         val clean = name.trim().ifEmpty { PairingCrypto.defaultDisplayName(cached.deviceIdHex) }.take(16)
         synchronized(lock) {
             cached = cached.copy(displayName = clean)
@@ -69,20 +81,20 @@ class PairStore(context: Context) {
         }
     }
 
-    fun listRiders(): List<PairedRider> = synchronized(lock) {
+    override fun listRiders(): List<PairedRider> = synchronized(lock) {
         cached.riders.map { it.toPublic() }
     }
 
-    fun allStoredRiders(): List<StoredPairedRider> = synchronized(lock) {
+    override fun allStoredRiders(): List<StoredPairedRider> = synchronized(lock) {
         cached.riders.map { it.copy(pairKey = it.pairKey.copyOf()) }
     }
 
-    fun getRider(peerIdHex: String): StoredPairedRider? = synchronized(lock) {
+    override fun getRider(peerIdHex: String): StoredPairedRider? = synchronized(lock) {
         val found = cached.riders.firstOrNull { it.peerIdHex.equals(peerIdHex, ignoreCase = true) }
         found?.copy(pairKey = found.pairKey.copyOf())
     }
 
-    fun saveRider(peerIdHex: String, peerName: String, pairKey: ByteArray, pairedAtMs: Long) {
+    override fun saveRider(peerIdHex: String, peerName: String, pairKey: ByteArray, pairedAtMs: Long) {
         val normalizedId = peerIdHex.lowercase()
         val entry = StoredPairedRider(
             peerIdHex = normalizedId,
@@ -97,7 +109,7 @@ class PairStore(context: Context) {
         }
     }
 
-    fun forgetRider(peerIdHex: String) {
+    override fun forgetRider(peerIdHex: String) {
         synchronized(lock) {
             val updated = cached.riders.filterNot { it.peerIdHex.equals(peerIdHex, ignoreCase = true) }
             if (updated.size != cached.riders.size) {

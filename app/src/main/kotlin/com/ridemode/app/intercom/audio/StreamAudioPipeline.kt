@@ -1,5 +1,8 @@
 package com.ridemode.app.intercom.audio
 
+import android.os.SystemClock
+import com.ridemode.app.diagnostics.DiagCode
+import com.ridemode.app.diagnostics.Outcome
 import com.ridemode.app.intercom.diag.IntercomLog
 import java.io.IOException
 import java.io.InputStream
@@ -16,7 +19,26 @@ class StreamAudioPipeline(
     private val log: IntercomLog,
 ) {
     private val codec = ConcentusOpusCodec()
-    private val jitterBuffer = JitterBuffer(targetDepth = 3, maxDepth = 10)
+    @Volatile private var lastDropLogMs = 0L
+    @Volatile private var lastUnderrunLogMs = 0L
+    private val jitterBuffer = JitterBuffer(
+        targetDepth = 3,
+        maxDepth = 10,
+        onOverflowDrop = {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastDropLogMs >= 5_000L) {
+                lastDropLogMs = now
+                log.event(DiagCode.INTERCOM_JITTER_DROP, Outcome.REJECTED)
+            }
+        },
+        onUnderrun = {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastUnderrunLogMs >= 5_000L) {
+                lastUnderrunLogMs = now
+                log.event(DiagCode.INTERCOM_JITTER_UNDERRUN, Outcome.REJECTED)
+            }
+        },
+    )
     private val captureEngine = CaptureEngine(log)
     private val playoutEngine = PlayoutEngine(codec, jitterBuffer)
 

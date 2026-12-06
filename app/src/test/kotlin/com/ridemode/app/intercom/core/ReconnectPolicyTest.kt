@@ -1,0 +1,212 @@
+package com.ridemode.app.intercom.core
+
+import com.ridemode.app.diagnostics.DiagBuffer
+import com.ridemode.app.diagnostics.DiagCode
+import com.ridemode.app.diagnostics.Outcome
+import com.ridemode.app.intercom.diag.IntercomLog
+import com.ridemode.app.intercom.net.IntercomTransport
+import com.ridemode.app.intercom.net.TransportListener
+import com.ridemode.app.intercom.permissions.IntercomPreconditions
+import com.ridemode.app.intercom.permissions.PermissionStatus
+import com.ridemode.app.intercom.security.IntercomPairRepository
+import com.ridemode.app.intercom.security.PairingCrypto
+import com.ridemode.app.intercom.security.StoredPairedRider
+import java.io.InputStream
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ReconnectPolicyTest {
+    @Test
+    fun backoffMatchesSpec1s2s3s5sForever() {
+        assertEquals(1_000L, IntercomController.backoffMillisForAttempt(0))
+        assertEquals(2_000L, IntercomController.backoffMillisForAttempt(1))
+        assertEquals(3_000L, IntercomController.backoffMillisForAttempt(2))
+        assertEquals(5_000L, IntercomController.backoffMillisForAttempt(3))
+        assertEquals(5_000L, IntercomController.backoffMillisForAttempt(4))
+        assertEquals(5_000L, IntercomController.backoffMillisForAttempt(25))
+    }
+
+    @Test
+    fun unknownReconnectTokenIsRejectedBeforeHandshake() {
+        val repoInit = FakePairRepo("00000000000000000000000000000001", "Alice")
+        val repoResp = FakePairRepo("ffffffffffffffffffffffffffffffff", "Bob")
+        val pairKey = PairingCrypto.randomBytes(32)
+        val strangerKey = PairingCrypto.randomBytes(32)
+        repoResp.saveRider(repoInit.deviceIdHex(), "Alice", pairKey, 1_000L)
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val diag = DiagBuffer()
+        val fakeTransport = FakeTransport()
+        val controller = IntercomController(
+            log = IntercomLog(diag),
+            scope = scope,
+            preconditionsProvider = { grantedPreconditions() },
+            startForegroundService = {},
+            pairStore = repoResp,
+            transport = fakeTransport,
+        )
+        try {
+            controller.startSession()
+            controller.onServiceForegroundReady()
+
+            val strangerInfo = PairingCrypto.encodeReconnectEndpointInfo(strangerKey)
+            controller.onConnectionInitiated(
+                endpointId = "ep-stranger",
+                authBind = byteArrayOf(1, 2, 3),
+                isIncomingConnection = true,
+                endpointInfo = strangerInfo,
+            )
+            assertTrue("Unknown token must be rejected", fakeTransport.rejectedEndpoints.contains("ep-stranger"))
+            assertFalse(fakeTransport.acceptedEndpoints.contains("ep-stranger"))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun twoControllersReconnectAndReachConnectedOnTwoHeartbeats() {
+        val idInit = "00000000000000000000000000000001"
+        val idResp = "00000000000000000000000000000002"
+        val repoInit = FakePairRepo(idInit, "Alice")
+        val repoResp = FakePairRepo(idResp, "Bob")
+        val pairKey = PairingCrypto.randomBytes(32)
+        repoInit.saveRider(idResp, "Bob", pairKey, 1_000L)
+        repoResp.saveRider(idInit, "Alice", pairKey, 1_000L)
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val initTransport = FakeTransport()
+        val respTransport = FakeTransport()
+        val initCtrl = IntercomController(
+            log = IntercomLog(DiagBuffer()),
+            scope = scope,
+            preconditionsProvider = { grantedPreconditions() },
+            startForegroundService = {},
+            pairStore = repoInit,
+            transport = initTransport,
+        )
+        val respDiag = DiagBuffer()
+        val respCtrl = IntercomController(
+            log = IntercomLog(respDiag),
+            scope = scope,
+            preconditionsProvider = { grantedPreconditions() },
+            startForegroundService = {},
+            pairStore = repoResp,
+            transport = respTransport,
+        )
+        // Cross-wire control bytes between both controllers
+        initTransport.onSendBytes = { _, bytes -> respCtrl.onBytesReceived("ep-a", bytes) }
+        respTransport.onSendBytes = { _, bytes -> initCtrl.onBytesReceived("ep-b", bytes) }
+
+        try {
+            initCtrl.startSession()
+            respCtrl.startSession()
+            initCtrl.onServiceForegroundReady()
+            respCtrl.onServiceForegroundReady()
+
+            assertTrue(initTransport.discovering)
+            assertTrue(respTransport.advertising)
+
+            val respAdv = respTransport.lastAdvInfo!!
+            initCtrl.onEndpointFound("ep-b", respAdv)
+            assertTrue(initTransport.requestedEndpoints.contains("ep-b"))
+
+            val authBind = byteArrayOf(7, 8, 9, 10)
+            initCtrl.onConnectionInitiated("ep-b", authBind, false, respAdv)
+            respCtrl.onConnectionInitiated("ep-a", authBind, true, initTransport.lastRequestInfo!!)
+            assertTrue(initTransport.acceptedEndpoints.contains("ep-b"))
+            assertTrue(respTransport.acceptedEndpoints.contains("ep-a"))
+
+            // Trigger connection completion: Responder sends HelloChallenge -> ProofJ -> ProofH -> HB
+            respCtrl.onConnectionResult("ep-a", true)
+            initCtrl.onConnectionResult("ep-b", true)
+
+            // Wait briefly for supervision coroutine first 2 HBs (~600ms max)
+            val deadline = System.currentTimeMillis() + 2_500L
+            while (System.currentTimeMillis() < deadline &&
+                (initCtrl.state.value.mode != IntercomMode.CONNECTED ||
+                    respCtrl.state.value.mode != IntercomMode.CONNECTED)
+            ) {
+                Thread.sleep(50L)
+            }
+            assertEquals(IntercomMode.CONNECTED, initCtrl.state.value.mode)
+            assertEquals(IntercomMode.CONNECTED, respCtrl.state.value.mode)
+            assertTrue(respDiag.snapshot().any { it.code == DiagCode.INTERCOM_LINK_UP && it.outcome == Outcome.OK })
+        } finally {
+            initCtrl.endSession()
+            respCtrl.endSession()
+            scope.cancel()
+        }
+    }
+
+    private fun grantedPreconditions() = IntercomPreconditions(
+        permissions = listOf(PermissionStatus("All", true, "")),
+        bluetoothEnabled = true,
+        locationEnabled = true,
+        playServicesOk = true,
+        earbudsConnected = true,
+    )
+
+    private class FakePairRepo(
+        private val idHex: String,
+        private var name: String,
+    ) : IntercomPairRepository {
+        private val list = mutableListOf<StoredPairedRider>()
+        override fun deviceIdHex(): String = idHex
+        override fun deviceIdBytes(): ByteArray = PairingCrypto.hexToBytes(idHex)
+        override fun displayName(): String = name
+        override fun setDisplayName(name: String) { this.name = name }
+        override fun listRiders(): List<PairedRider> = list.map { it.toPublic() }
+        override fun allStoredRiders(): List<StoredPairedRider> = list.map { it.copy(pairKey = it.pairKey.copyOf()) }
+        override fun getRider(peerIdHex: String): StoredPairedRider? =
+            list.firstOrNull { it.peerIdHex.equals(peerIdHex, true) }?.let { it.copy(pairKey = it.pairKey.copyOf()) }
+        override fun saveRider(peerIdHex: String, peerName: String, pairKey: ByteArray, pairedAtMs: Long) {
+            list.removeAll { it.peerIdHex.equals(peerIdHex, true) }
+            list.add(StoredPairedRider(peerIdHex.lowercase(), peerName, pairKey.copyOf(), pairedAtMs))
+        }
+        override fun forgetRider(peerIdHex: String) { list.removeAll { it.peerIdHex.equals(peerIdHex, true) } }
+    }
+
+    private class FakeTransport : IntercomTransport {
+        var advertising = false
+        var discovering = false
+        var lastAdvInfo: ByteArray? = null
+        var lastRequestInfo: ByteArray? = null
+        val acceptedEndpoints = mutableListOf<String>()
+        val rejectedEndpoints = mutableListOf<String>()
+        val requestedEndpoints = mutableListOf<String>()
+        var onSendBytes: ((String, ByteArray) -> Unit)? = null
+
+        override fun setListener(listener: TransportListener?) = Unit
+        override fun startAdvertising(endpointInfo: ByteArray, onResult: (Boolean) -> Unit) {
+            advertising = true
+            lastAdvInfo = endpointInfo
+            onResult(true)
+        }
+        override fun stopAdvertising() { advertising = false }
+        override fun startDiscovery(onResult: (Boolean) -> Unit) {
+            discovering = true
+            onResult(true)
+        }
+        override fun stopDiscovery() { discovering = false }
+        override fun requestConnection(localEndpointInfo: ByteArray, remoteEndpointId: String, onResult: (Boolean) -> Unit) {
+            lastRequestInfo = localEndpointInfo
+            requestedEndpoints.add(remoteEndpointId)
+            onResult(true)
+        }
+        override fun acceptConnection(endpointId: String) { acceptedEndpoints.add(endpointId) }
+        override fun rejectConnection(endpointId: String) { rejectedEndpoints.add(endpointId) }
+        override fun disconnectFromEndpoint(endpointId: String) = Unit
+        override fun stopAllEndpoints() {
+            advertising = false
+            discovering = false
+        }
+        override fun sendBytes(endpointId: String, bytes: ByteArray) { onSendBytes?.invoke(endpointId, bytes) }
+        override fun sendStream(endpointId: String, stream: InputStream) { runCatching { stream.close() } }
+    }
+}
