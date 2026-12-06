@@ -134,6 +134,7 @@ class IntercomExclusivityAndCallTest {
         override fun allStoredRiders(): List<StoredPairedRider> = listOf(peer.copy(pairKey = peer.pairKey.copyOf()))
         override fun getRider(peerIdHex: String): StoredPairedRider? = peer.copy(pairKey = peer.pairKey.copyOf())
         override fun saveRider(peerIdHex: String, peerName: String, pairKey: ByteArray, pairedAtMs: Long) = Unit
+        override fun updatePeerName(peerIdHex: String, peerName: String) = Unit
         override fun forgetRider(peerIdHex: String) = Unit
     }
 }

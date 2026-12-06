@@ -967,6 +967,7 @@ class IntercomController(
         }
         try {
             attempt.remoteNonce = msg.nonce.copyOf()
+            attempt.remoteName = msg.senderName.trim().take(16)
             val proofInit = PairingCrypto.computeReconnectProofInit(
                 pairKey = storedPeer.pairKey,
                 initId = store.deviceIdBytes(),
@@ -1022,6 +1023,13 @@ class IntercomController(
                 authBind = attempt.authBind,
             )
             transport?.sendBytes(endpointId, ControlProtocol.encode(ControlMessage.ProofH(true, proofResp)))
+            val cleanPeerName = msg.senderName.trim().take(16)
+            if (cleanPeerName.isNotEmpty()) {
+                store.updatePeerName(peerIdHex, cleanPeerName)
+                _state.update { s ->
+                    s.copy(pairedRiders = store.listRiders(), activePeerName = cleanPeerName)
+                }
+            }
             transport?.stopAdvertising()
             linkStateMachine.onHandshakeVerified(nowMonoMs())
             startSupervisionAndStreams(endpointId)
@@ -1048,6 +1056,13 @@ class IntercomController(
             if (!PairingCrypto.constantTimeEquals(expectedResp, msg.mac)) {
                 handleSessionLinkDown()
                 return
+            }
+            val cleanPeerName = attempt.remoteName?.trim()?.take(16).orEmpty()
+            if (cleanPeerName.isNotEmpty()) {
+                store.updatePeerName(attempt.peer.peerIdHex, cleanPeerName)
+                _state.update { s ->
+                    s.copy(pairedRiders = store.listRiders(), activePeerName = cleanPeerName)
+                }
             }
             linkStateMachine.onHandshakeVerified(nowMonoMs())
             startSupervisionAndStreams(endpointId)
@@ -1364,6 +1379,7 @@ class IntercomController(
         val isInitiator: Boolean,
         var authBind: ByteArray = ByteArray(0),
         var remoteNonce: ByteArray? = null,
+        var remoteName: String? = null,
     )
 
     private class JoinerPairAttempt(

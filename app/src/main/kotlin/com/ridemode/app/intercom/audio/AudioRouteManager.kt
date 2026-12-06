@@ -122,7 +122,16 @@ class AudioRouteManager(
             }
             res
         } else {
-            tryAcquireLegacySco() || tryAcquireLegacySco()
+            try {
+                Thread.sleep(150L)
+            } catch (_: InterruptedException) {
+            }
+            var res = tryAcquireLegacySco()
+            if (!res) {
+                resetLegacyScoBeforeRetry()
+                res = tryAcquireLegacySco()
+            }
+            res
         }
 
         if (ok) {
@@ -162,28 +171,52 @@ class AudioRouteManager(
     }
 
     @Suppress("DEPRECATION")
+    private fun resetLegacyScoBeforeRetry() {
+        try {
+            audioManager.isBluetoothScoOn = false
+            audioManager.stopBluetoothSco()
+            Thread.sleep(200L)
+        } catch (_: Exception) {
+        }
+    }
+
+    @Suppress("DEPRECATION")
     private fun tryAcquireLegacySco(): Boolean {
         if (audioManager.isBluetoothScoOn) return true
         val latch = CountDownLatch(1)
-        var connected = false
+        @Volatile var connected = false
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (isInitialStickyBroadcast) return
                 val state = intent?.getIntExtra(
                     AudioManager.EXTRA_SCO_AUDIO_STATE,
-                    AudioManager.SCO_AUDIO_STATE_DISCONNECTED,
+                    AudioManager.SCO_AUDIO_STATE_ERROR,
                 ) ?: return
-                if (state == AudioManager.SCO_AUDIO_STATE_CONNECTED) {
-                    connected = true
-                    latch.countDown()
+                when (state) {
+                    AudioManager.SCO_AUDIO_STATE_CONNECTED -> {
+                        try {
+                            audioManager.isBluetoothScoOn = true
+                        } catch (_: Exception) {
+                        }
+                        connected = true
+                        latch.countDown()
+                    }
+                    AudioManager.SCO_AUDIO_STATE_ERROR -> {
+                        latch.countDown()
+                    }
                 }
             }
         }
         return try {
             appContext.registerReceiver(receiver, IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED))
             audioManager.startBluetoothSco()
-            audioManager.isBluetoothScoOn = true
-            latch.await(4_000L, TimeUnit.MILLISECONDS)
-            connected || audioManager.isBluetoothScoOn
+            latch.await(3_500L, TimeUnit.MILLISECONDS)
+            if (connected || audioManager.isBluetoothScoOn) {
+                audioManager.isBluetoothScoOn = true
+                true
+            } else {
+                false
+            }
         } catch (_: Exception) {
             false
         } finally {

@@ -51,6 +51,7 @@ interface IntercomPairRepository {
     fun allStoredRiders(): List<StoredPairedRider>
     fun getRider(peerIdHex: String): StoredPairedRider?
     fun saveRider(peerIdHex: String, peerName: String, pairKey: ByteArray, pairedAtMs: Long)
+    fun updatePeerName(peerIdHex: String, peerName: String)
     fun forgetRider(peerIdHex: String)
 }
 
@@ -106,6 +107,26 @@ class PairStore(context: Context) : IntercomPairRepository {
             val remaining = cached.riders.filterNot { it.peerIdHex.equals(normalizedId, ignoreCase = true) }
             cached = cached.copy(riders = listOf(entry) + remaining)
             persistLocked(cached)
+        }
+    }
+
+    override fun updatePeerName(peerIdHex: String, peerName: String) {
+        val clean = peerName.trim().take(16)
+        if (clean.isEmpty()) return
+        synchronized(lock) {
+            var changed = false
+            val updated = cached.riders.map { r ->
+                if (r.peerIdHex.equals(peerIdHex, ignoreCase = true) && r.peerName != clean) {
+                    changed = true
+                    r.copy(peerName = clean)
+                } else {
+                    r
+                }
+            }
+            if (changed) {
+                cached = cached.copy(riders = updated)
+                persistLocked(cached)
+            }
         }
     }
 

@@ -155,11 +155,13 @@ fun IntercomScreen(
                 onEndSession = { viewModel.endSession() },
             )
             st.mode == IntercomMode.VISIBLE -> VisibleView(
+                displayName = st.displayName,
                 remainingSec = st.visibleRemainingSec,
                 failedAttempts = st.visibleFailedAttempts,
                 onStop = { viewModel.stopVisible() },
             )
             st.mode == IntercomMode.FINDING || st.mode == IntercomMode.AUTHENTICATING -> FindingView(
+                displayName = st.displayName,
                 riders = st.visibleRiders,
                 onSelect = {
                     viewModel.clearAuthFeedback()
@@ -193,6 +195,11 @@ private fun IdleView(
     Surface(color = RideColors.Surface, shape = RoundedCornerShape(14.dp)) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Your Rider Name", fontWeight = FontWeight.SemiBold, color = RideColors.TextPrimary)
+            Text(
+                "You appear to other riders as: ${state.displayName}",
+                fontSize = 12.sp,
+                color = RideColors.BlueAccent,
+            )
             OutlinedTextField(
                 value = state.displayName,
                 onValueChange = { onNameChange(it.take(16)) },
@@ -283,7 +290,7 @@ private fun IdleView(
 }
 
 @Composable
-private fun VisibleView(remainingSec: Int, failedAttempts: Int, onStop: () -> Unit) {
+private fun VisibleView(displayName: String, remainingSec: Int, failedAttempts: Int, onStop: () -> Unit) {
     val mins = remainingSec / 60
     val secs = remainingSec % 60
     val formatted = "%d:%02d".format(mins, secs)
@@ -297,9 +304,10 @@ private fun VisibleView(remainingSec: Int, failedAttempts: Int, onStop: () -> Un
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            Text("You are: $displayName", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = RideColors.TextPrimary)
             Text("Visible for $formatted", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = RideColors.BlueAccent)
             Text(
-                "Ask your riding partner to tap 'Find riders' and enter your password.",
+                "Ask your riding partner to tap 'Find riders', select \"$displayName\", and enter your password.",
                 fontSize = 13.sp,
                 color = RideColors.TextSecondary,
             )
@@ -319,12 +327,14 @@ private fun VisibleView(remainingSec: Int, failedAttempts: Int, onStop: () -> Un
 
 @Composable
 private fun FindingView(
+    displayName: String,
     riders: List<VisibleRider>,
     onSelect: (VisibleRider) -> Unit,
     onStop: () -> Unit,
 ) {
     Surface(color = RideColors.Surface, shape = RoundedCornerShape(14.dp)) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("You are: $displayName", fontSize = 13.sp, color = RideColors.TextSecondary)
             Text("Searching for visible riders...", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = RideColors.BlueAccent)
             if (riders.isEmpty()) {
                 Text("No visible riders found nearby yet.", fontSize = 13.sp, color = RideColors.TextSecondary)
@@ -382,6 +392,7 @@ private fun SessionView(
                 fontWeight = FontWeight.ExtraBold,
                 color = if (state.mode == IntercomMode.CONNECTED) RideColors.BlueAccent else RideColors.AmberWait,
             )
+            Text("You: ${state.displayName}", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = RideColors.TextSecondary)
             Text("Peer: $peer${if (state.peerMuted) " (muted)" else ""}", fontSize = 15.sp, color = RideColors.TextPrimary)
             Text(
                 "Link quality: ${state.linkQuality.label}${state.lastRttMs?.let { " · RTT ${it}ms" } ?: ""}",

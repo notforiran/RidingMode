@@ -178,6 +178,7 @@ class ReconnectPolicyTest {
             list.removeAll { it.peerIdHex.equals(peerIdHex, true) }
             list.add(StoredPairedRider(peerIdHex.lowercase(), peerName, pairKey.copyOf(), pairedAtMs))
         }
+        override fun updatePeerName(peerIdHex: String, peerName: String) = Unit
         override fun forgetRider(peerIdHex: String) { list.removeAll { it.peerIdHex.equals(peerIdHex, true) } }
     }
 

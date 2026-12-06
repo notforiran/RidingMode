@@ -16,7 +16,7 @@ enum class IntercomErrorReason(val message: String, val fixLabel: String) {
     LOCATION_OFF("Location services must be enabled for Nearby discovery", "Open Location Settings"),
     PLAY_SERVICES_MISSING("Google Play Services is missing or outdated", "Check Play Services"),
     BLUETOOTH_OFF("Bluetooth is turned off", "Open Bluetooth Settings"),
-    AUDIO_ROUTE_FAILED("Could not open Bluetooth headset audio channel", "Bluetooth Settings"),
+    AUDIO_ROUTE_FAILED("Could not open Bluetooth headset audio channel (verify Calls audio is ON)", "Bluetooth Settings"),
 }
 
 enum class LinkQuality(val label: String) {

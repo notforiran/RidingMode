@@ -155,10 +155,10 @@ class IntercomService : Service() {
 
         val peer = st.activePeerName ?: "peer"
         val statusText = when {
-            st.pausedForCall -> "Paused for phone call"
-            st.mode == IntercomMode.CONNECTED -> "Connected to $peer (${st.linkQuality.label})"
-            st.mode == IntercomMode.SEARCHING -> "Searching for $peer..."
-            else -> "Starting Intercom..."
+            st.pausedForCall -> "You: ${st.displayName} · Paused for phone call"
+            st.mode == IntercomMode.CONNECTED -> "You: ${st.displayName} · Connected to $peer (${st.linkQuality.label})"
+            st.mode == IntercomMode.SEARCHING -> "You: ${st.displayName} · Searching for $peer..."
+            else -> "You: ${st.displayName} · Starting Intercom..."
         }
         val muteLabel = if (st.isMuted) "Unmute" else "Mute"
 
