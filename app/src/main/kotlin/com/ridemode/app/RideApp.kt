@@ -16,7 +16,9 @@ import com.ridemode.app.diagnostics.Subsystem
 import com.ridemode.app.diagnostics.TeeSink
 import com.ridemode.app.intercom.audio.AudioRouteManager
 import com.ridemode.app.intercom.audio.LoopbackTester
+import com.ridemode.app.intercom.core.IntercomCallObserver
 import com.ridemode.app.intercom.core.IntercomController
+import com.ridemode.app.intercom.core.IntercomSystemBridge
 import com.ridemode.app.intercom.diag.IntercomLog
 import com.ridemode.app.intercom.permissions.IntercomPermissions
 import com.ridemode.app.intercom.service.IntercomService
@@ -38,9 +40,13 @@ import com.ridemode.app.speech.WakeGate
 import com.ridemode.app.state.RideController
 import com.ridemode.app.state.RideEffect
 import com.ridemode.app.state.RideEffectHandler
+import com.ridemode.app.state.RideEvent
 import com.ridemode.app.state.RideState
+import com.ridemode.app.state.StopReason
 import com.ridemode.app.state.isRunning
 import com.ridemode.app.tts.AndroidSpeaker
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -48,7 +54,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import java.io.File
 
 /** Logcat sink: enumerated names only, same content as Diagnostics. */
 private class LogcatSink : DiagSink {
@@ -72,6 +77,7 @@ class AppGraph(
     val coordinator: RideCoordinator,
     val notificationBridge: NotificationBridge,
     val intercomController: IntercomController,
+    val activityVisible: AtomicBoolean = AtomicBoolean(false),
 )
 
 class RideApp : Application() {
@@ -199,12 +205,46 @@ class RideApp : Application() {
             isRideActiveProvider = { controller.state.value.isRunning && controller.state.value !is RideState.Starting },
         )
 
+        val activityVisibleFlag = AtomicBoolean(false)
+        val audioManager = getSystemService(android.media.AudioManager::class.java)
         val intercomLog = IntercomLog(sink)
         val intercomRouteManager = AudioRouteManager(this, intercomLog)
         val loopbackTester = LoopbackTester(intercomRouteManager, intercomLog, appScope)
         val streamPipeline = com.ridemode.app.intercom.audio.StreamAudioPipeline(intercomRouteManager, intercomLog)
         val pairStore = com.ridemode.app.intercom.security.PairStore(this)
         val nearbyTransport = com.ridemode.app.intercom.net.NearbyTransport(this)
+        val callObserver = IntercomCallObserver(this)
+        val systemBridge = object : IntercomSystemBridge {
+            override fun isAssistantActive(): Boolean = controller.state.value.isRunning
+
+            override fun stopAssistant() {
+                controller.dispatch(RideEvent.StopRequested(StopReason.USER_UI))
+            }
+
+            override fun restoreAssistant() {
+                val p = PermissionChecker.check(this@RideApp, listenerComponent)
+                controller.dispatch(RideEvent.UiStart(permissionsOk = p.essentialGranted, activityVisible = activityVisibleFlag.get()))
+            }
+
+            override fun isActivityVisible(): Boolean = activityVisibleFlag.get()
+
+            override fun isMusicPlaying(): Boolean = audioManager?.isMusicActive == true
+
+            override fun resumeMusicIfNeeded() {
+                appScope.launch {
+                    val p = PermissionChecker.check(this@RideApp, listenerComponent)
+                    mediaControl.playOrResume(settingsFlow.value.defaultPlayerPackage, p.notificationListenerEnabled)
+                }
+            }
+
+            override fun startCallObserver(onCallStateChanged: (Int) -> Unit) {
+                callObserver.start(onCallStateChanged)
+            }
+
+            override fun stopCallObserver() {
+                callObserver.stop()
+            }
+        }
         val intercomController = IntercomController(
             log = intercomLog,
             scope = appScope,
@@ -214,6 +254,7 @@ class RideApp : Application() {
             pairStore = pairStore,
             transport = nearbyTransport,
             audioPipeline = streamPipeline,
+            systemBridge = systemBridge,
         )
 
         graph = AppGraph(
@@ -230,6 +271,7 @@ class RideApp : Application() {
             coordinator = coordinator,
             notificationBridge = notificationBridge,
             intercomController = intercomController,
+            activityVisible = activityVisibleFlag,
         )
         // Pre-warm TTS, live audio-route monitor, and Vosk asset unpack (no mic/service active)
         btMonitor.observePassive()

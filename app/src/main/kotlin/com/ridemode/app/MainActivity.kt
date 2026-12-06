@@ -94,9 +94,20 @@ class MainActivity : ComponentActivity() {
                 // Refresh permissions whenever returning from Android system Settings.
                 DisposableEffect(this@MainActivity) {
                     val observer = LifecycleEventObserver { _, event ->
-                        if (event == Lifecycle.Event.ON_RESUME) {
-                            perms = PermissionChecker.check(this@MainActivity, graph.listenerComponent)
-                            intercomPerms = IntercomPermissions.check(this@MainActivity)
+                        when (event) {
+                            Lifecycle.Event.ON_START -> {
+                                graph.activityVisible.set(true)
+                                graph.intercomController.onActivityVisibilityChanged(true)
+                            }
+                            Lifecycle.Event.ON_RESUME -> {
+                                perms = PermissionChecker.check(this@MainActivity, graph.listenerComponent)
+                                intercomPerms = IntercomPermissions.check(this@MainActivity)
+                            }
+                            Lifecycle.Event.ON_STOP -> {
+                                graph.activityVisible.set(false)
+                                graph.intercomController.onActivityVisibilityChanged(false)
+                            }
+                            else -> Unit
                         }
                     }
                     this@MainActivity.lifecycle.addObserver(observer)
@@ -119,6 +130,9 @@ class MainActivity : ComponentActivity() {
                                 if (!perms.essentialGranted) {
                                     screen = Screen.ONBOARDING
                                 } else {
+                                    if (graph.intercomController.state.value.isSessionActive) {
+                                        graph.intercomController.endSessionWithoutAssistantRestore()
+                                    }
                                     graph.controller.dispatch(
                                         RideEvent.UiStart(
                                             permissionsOk = true,

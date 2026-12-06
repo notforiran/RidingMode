@@ -30,6 +30,20 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /**
+ * Isolation bridge between the Intercom module and Ride Mode v1.0 / system phone services (§10).
+ */
+interface IntercomSystemBridge {
+    fun isAssistantActive(): Boolean = false
+    fun stopAssistant() {}
+    fun restoreAssistant() {}
+    fun isActivityVisible(): Boolean = true
+    fun isMusicPlaying(): Boolean = false
+    fun resumeMusicIfNeeded() {}
+    fun startCallObserver(onCallStateChanged: (Int) -> Unit) {}
+    fun stopCallObserver() {}
+}
+
+/**
  * Central state machine & coordinator for the Rider Intercom module.
  * Owns visibility/discovery pairing, encrypted PairStore persistence, live link supervision,
  * full-duplex Opus/Nearby audio streaming, ToneArbiter tones, and reconnect orchestration.
@@ -43,6 +57,7 @@ class IntercomController(
     private val pairStore: IntercomPairRepository? = null,
     private val transport: IntercomTransport? = null,
     private val audioPipeline: StreamAudioPipeline? = null,
+    private val systemBridge: IntercomSystemBridge = object : IntercomSystemBridge {},
     private val nowMonoMs: () -> Long = { SystemClock.elapsedRealtime() },
 ) : TransportListener {
 
@@ -74,6 +89,9 @@ class IntercomController(
     @Volatile private var activeReconnectAttempt: ReconnectAttempt? = null
     @Volatile private var reconnectFailureStreak: Int = 0
     @Volatile private var isSessionRunning: Boolean = false
+    @Volatile private var assistantWasActive: Boolean = false
+    @Volatile private var musicWasPlayingBeforeSession: Boolean = false
+    @Volatile private var pendingAssistantRestore: Boolean = false
 
     init {
         transport?.setListener(this)
@@ -258,6 +276,13 @@ class IntercomController(
         cancelAllPairingState()
         transport?.stopAllEndpoints()
 
+        pendingAssistantRestore = false
+        musicWasPlayingBeforeSession = systemBridge.isMusicPlaying()
+        assistantWasActive = systemBridge.isAssistantActive()
+        if (assistantWasActive) {
+            systemBridge.stopAssistant()
+        }
+
         val peer = st.pairedRiders.first()
         isSessionRunning = true
         reconnectFailureStreak = 0
@@ -287,19 +312,103 @@ class IntercomController(
         if (!isSessionRunning) return
         sessionSetupJob?.cancel()
         sessionSetupJob = scope.launch(Dispatchers.IO) {
+            var waitMs = 0
+            while (isSessionRunning && systemBridge.isAssistantActive() && waitMs < 1_500) {
+                delay(100L)
+                waitMs += 100
+            }
+            if (!isSessionRunning) return@launch
+
             val ready = audioPipeline?.ensurePlayoutReady() ?: true
             if (!isSessionRunning) {
                 audioPipeline?.stopAll()
                 return@launch
             }
             if (!ready) {
-                isSessionRunning = false
-                transport?.stopAllEndpoints()
+                endSession(restoreAssistant = false)
                 reportError(IntercomErrorReason.AUDIO_ROUTE_FAILED)
                 return@launch
             }
+            systemBridge.startCallObserver { callState ->
+                onPhoneCallStateChanged(callState)
+            }
+            audioPipeline?.routeManager?.startWatchingHeadset(
+                onLost = { onHeadsetDisconnectedDuringSession() },
+                onReturned = { onHeadsetReconnectedDuringSession() },
+            )
             startToneArbiterLoop()
             scheduleReconnectSearch(immediate = true)
+        }
+    }
+
+    fun onPhoneCallStateChanged(callState: Int) {
+        if (!isSessionRunning) return
+        when (callState) {
+            1, 2 -> { // RINGING or OFFHOOK
+                if (!_state.value.pausedForCall) {
+                    _state.update { it.copy(pausedForCall = true) }
+                    audioPipeline?.pauseForCall()
+                    log.event(DiagCode.INTERCOM_CALL_PAUSED)
+                }
+            }
+            0 -> { // IDLE
+                if (_state.value.pausedForCall) {
+                    _state.update { it.copy(pausedForCall = false) }
+                    log.event(DiagCode.INTERCOM_CALL_RESUMED)
+                    scope.launch(Dispatchers.IO) {
+                        delay(400L)
+                        if (isSessionRunning && !_state.value.pausedForCall) {
+                            val ok = audioPipeline?.resumeAfterCall {
+                                onAudioStreamFailure()
+                            } ?: true
+                            if (!ok && isSessionRunning) {
+                                _state.update { it.copy(error = IntercomErrorReason.EARBUDS_NOT_CONNECTED) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun onActivityVisibilityChanged(visible: Boolean) {
+        if (visible && pendingAssistantRestore && !isSessionRunning) {
+            pendingAssistantRestore = false
+            systemBridge.restoreAssistant()
+        }
+    }
+
+    fun endSessionWithoutAssistantRestore() {
+        endSession(restoreAssistant = false)
+    }
+
+    private fun onHeadsetDisconnectedDuringSession() {
+        if (!isSessionRunning || _state.value.pausedForCall) return
+        audioPipeline?.pauseForCall()
+        _state.update { it.copy(error = IntercomErrorReason.EARBUDS_NOT_CONNECTED) }
+        log.event(DiagCode.INTERCOM_ROUTE_ERROR, Outcome.REJECTED)
+    }
+
+    private fun onHeadsetReconnectedDuringSession() {
+        if (!isSessionRunning || _state.value.pausedForCall) return
+        if (_state.value.error != IntercomErrorReason.EARBUDS_NOT_CONNECTED) return
+        scope.launch(Dispatchers.IO) {
+            delay(350L)
+            if (!isSessionRunning || _state.value.pausedForCall) return@launch
+            val ok = audioPipeline?.resumeAfterCall { onAudioStreamFailure() } ?: true
+            if (ok) {
+                _state.update { it.copy(error = null) }
+            }
+        }
+    }
+
+    private fun onAudioStreamFailure() {
+        val ep = activeEndpointId ?: return
+        if (isSessionRunning && activeEndpointId == ep) {
+            if (linkStateMachine.onStreamFailed()) {
+                onLinkLostTransition()
+            }
+            handleSessionLinkDown()
         }
     }
 
@@ -315,7 +424,8 @@ class IntercomController(
         log.event(if (next) DiagCode.INTERCOM_MUTE_ON else DiagCode.INTERCOM_MUTE_OFF)
     }
 
-    fun endSession() {
+    fun endSession(restoreAssistant: Boolean = true) {
+        val wasRunning = isSessionRunning
         isSessionRunning = false
         sessionSetupJob?.cancel()
         sessionSetupJob = null
@@ -327,6 +437,9 @@ class IntercomController(
         supervisionJob = null
         toneArbiterJob?.cancel()
         toneArbiterJob = null
+
+        systemBridge.stopCallObserver()
+        audioPipeline?.routeManager?.stopWatchingHeadset()
 
         toneArbiter.reset()
         linkStateMachine.reset()
@@ -345,9 +458,31 @@ class IntercomController(
                 peerMuted = false,
                 pausedForCall = false,
                 lastRttMs = null,
+                error = null,
             )
         }
-        log.event(DiagCode.INTERCOM_SESSION_STOP)
+        if (wasRunning) {
+            log.event(DiagCode.INTERCOM_SESSION_STOP)
+        }
+
+        val shouldRestoreAssistant = restoreAssistant && assistantWasActive
+        val shouldResumeMusic = musicWasPlayingBeforeSession
+        assistantWasActive = false
+        musicWasPlayingBeforeSession = false
+
+        if (shouldRestoreAssistant) {
+            if (systemBridge.isActivityVisible()) {
+                systemBridge.restoreAssistant()
+            } else {
+                pendingAssistantRestore = true
+            }
+        }
+        if (shouldResumeMusic) {
+            scope.launch {
+                delay(450L)
+                systemBridge.resumeMusicIfNeeded()
+            }
+        }
     }
 
     fun toggleLoopbackDebug() {
