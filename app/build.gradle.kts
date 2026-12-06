@@ -66,7 +66,7 @@ dependencies {
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.activity.compose)
-    debugImplementation(libs.androidx.compose.ui.tooling.asProvider())
+    debugImplementation(libs.androidx.compose.ui.tooling.core)
 
     implementation(libs.androidx.datastore.preferences)
 
