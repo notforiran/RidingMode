@@ -27,3 +27,18 @@ Last updated: 2026-12-05
    - Upload `RideMode` (or `RideMode-final.zip`) to GitHub and run the `build` GitHub Actions workflow.
    - Pin `MODEL_SHA256` in `.github/workflows/build.yml` from the first CI run output.
    - Complete `docs/DEVICE_TEST_CHECKLIST.md` on the Galaxy A14 + R50i.
+
+---
+
+## Rider Intercom Module (Addendum v1.0, Stages 0–7)
+
+| Stage | Status | Evidence |
+|---|---|---|
+| 0 Integration Recon | done | `docs/INTERCOM_INTEGRATION_MAP.md` |
+| 1 Skeleton, Manifest, Nearby & Concentus Deps | CI green (`Run 47640429790`) | `gradle/libs.versions.toml`, `AndroidManifest.xml`, `IntercomService.kt`, `IntercomScreen.kt` |
+| 2 Audio Engine, Opus, JitterBuffer, ToneArbiter, Loopback | CI green (`Run 47641279493`) | `intercom/audio/*`, `ToneArbiter.kt`, unit tests (`ToneGeneratorTest`, `ToneArbiterTest`, `JitterBufferTest`, `FrameCodecTest`, `OpusCodecTest`) |
+| 3 Cryptography, Keystore PairStore, Nearby Pairing | CI green (`Run 47641888225`) | `PairingCrypto.kt`, `PairStore.kt`, `ControlProtocol.kt`, `NearbyTransport.kt`, `PairingCryptoTest`, `ControlProtocolTest` |
+| 4 Live Audio Stream, LinkStateMachine, Supervision & Tones | CI green (`Run 47642581199`) | `LinkStateMachine.kt`, `StreamAudioPipeline.kt`, `LinkStateMachineTest` |
+| 5 Auto-Reconnect & Rotating Token Advertising | CI green (`Run 47643770799`) | `IntercomController.kt` backoff/token search + `ReconnectPolicyTest` |
+| 6 System Integration (Exclusivity, Music, Calls, Headset Loss) | CI green (`Run 47644136104`) | `IntercomCallObserver.kt`, `RideApp.kt`, `MainActivity.kt`, `IntercomExclusivityAndCallTest` |
+| 7 Hardening, Docs & Final Verification | ready for final CI + 2-phone test | `docs/INTERCOM_README.md`, `scripts/check_no_internet.sh` passed on CI, 2-phone field test pending on physical devices |
