@@ -6,8 +6,8 @@ import com.ridemode.app.diagnostics.Outcome
 import com.ridemode.app.intercom.diag.IntercomLog
 import com.ridemode.app.intercom.net.IntercomTransport
 import com.ridemode.app.intercom.net.TransportListener
+import com.ridemode.app.intercom.permissions.IntercomPermissionItem
 import com.ridemode.app.intercom.permissions.IntercomPreconditions
-import com.ridemode.app.intercom.permissions.PermissionStatus
 import com.ridemode.app.intercom.security.IntercomPairRepository
 import com.ridemode.app.intercom.security.PairingCrypto
 import com.ridemode.app.intercom.security.StoredPairedRider
@@ -50,6 +50,7 @@ class ReconnectPolicyTest {
             startForegroundService = {},
             pairStore = repoResp,
             transport = fakeTransport,
+            nowMonoMs = { System.nanoTime() / 1_000_000L },
         )
         try {
             controller.startSession()
@@ -89,6 +90,7 @@ class ReconnectPolicyTest {
             startForegroundService = {},
             pairStore = repoInit,
             transport = initTransport,
+            nowMonoMs = { System.nanoTime() / 1_000_000L },
         )
         val respDiag = DiagBuffer()
         val respCtrl = IntercomController(
@@ -98,6 +100,7 @@ class ReconnectPolicyTest {
             startForegroundService = {},
             pairStore = repoResp,
             transport = respTransport,
+            nowMonoMs = { System.nanoTime() / 1_000_000L },
         )
         // Cross-wire control bytes between both controllers
         initTransport.onSendBytes = { _, bytes -> respCtrl.onBytesReceived("ep-a", bytes) }
@@ -145,9 +148,9 @@ class ReconnectPolicyTest {
     }
 
     private fun grantedPreconditions() = IntercomPreconditions(
-        permissions = listOf(PermissionStatus("All", true, "")),
-        bluetoothEnabled = true,
+        permissions = listOf(IntercomPermissionItem("android.permission.RECORD_AUDIO", "Mic", "", true)),
         locationEnabled = true,
+        bluetoothEnabled = true,
         playServicesOk = true,
         earbudsConnected = true,
     )
