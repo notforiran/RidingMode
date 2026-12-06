@@ -1,8 +1,11 @@
 package com.ridemode.app.intercom.core
 
+import android.os.SystemClock
 import com.ridemode.app.diagnostics.DiagCode
 import com.ridemode.app.diagnostics.Outcome
+import com.ridemode.app.intercom.audio.IntercomTone
 import com.ridemode.app.intercom.audio.LoopbackTester
+import com.ridemode.app.intercom.audio.StreamAudioPipeline
 import com.ridemode.app.intercom.diag.IntercomLog
 import com.ridemode.app.intercom.net.ControlMessage
 import com.ridemode.app.intercom.net.ControlProtocol
@@ -13,9 +16,11 @@ import com.ridemode.app.intercom.permissions.IntercomPreconditions
 import com.ridemode.app.intercom.security.EndpointAdvertisingPayload
 import com.ridemode.app.intercom.security.PairStore
 import com.ridemode.app.intercom.security.PairingCrypto
+import com.ridemode.app.intercom.security.StoredPairedRider
 import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,8 +31,8 @@ import kotlinx.coroutines.launch
 
 /**
  * Central state machine & coordinator for the Rider Intercom module.
- * Owns visibility/discovery pairing handshakes, PairStore persistence, live link control,
- * and delegates audio capture/playout and Nearby transport without leaking secrets.
+ * Owns visibility/discovery pairing, encrypted PairStore persistence, live link supervision,
+ * full-duplex Opus/Nearby audio streaming, ToneArbiter tones, and reconnect orchestration.
  */
 class IntercomController(
     private val log: IntercomLog,
@@ -37,6 +42,8 @@ class IntercomController(
     private val loopbackTester: LoopbackTester? = null,
     private val pairStore: PairStore? = null,
     private val transport: IntercomTransport? = null,
+    private val audioPipeline: StreamAudioPipeline? = null,
+    private val nowMonoMs: () -> Long = { SystemClock.elapsedRealtime() },
 ) : TransportListener {
 
     private val _state = MutableStateFlow(
@@ -47,13 +54,25 @@ class IntercomController(
     )
     val state: StateFlow<IntercomState> = _state.asStateFlow()
 
+    private val linkStateMachine = LinkStateMachine()
+    private val toneArbiter = ToneArbiter()
+
     private var visibleTimerJob: Job? = null
     private var joinerTimeoutJob: Job? = null
+    private var sessionSetupJob: Job? = null
+    private var reconnectJob: Job? = null
+    private var supervisionJob: Job? = null
+    private var toneArbiterJob: Job? = null
 
     private var pendingHostPassword: CharArray? = null
     private val peerLockouts = ConcurrentHashMap<String, LockoutRecord>()
     private val hostAttempts = ConcurrentHashMap<String, HostPairAttempt>()
     private var joinerAttempt: JoinerPairAttempt? = null
+
+    @Volatile private var activeEndpointId: String? = null
+    @Volatile private var activeReconnectAttempt: ReconnectAttempt? = null
+    @Volatile private var reconnectFailureStreak: Int = 0
+    @Volatile private var isSessionRunning: Boolean = false
 
     init {
         transport?.setListener(this)
@@ -239,6 +258,13 @@ class IntercomController(
         transport?.stopAllEndpoints()
 
         val peer = st.pairedRiders.first()
+        isSessionRunning = true
+        reconnectFailureStreak = 0
+        activeEndpointId = null
+        activeReconnectAttempt = null
+        linkStateMachine.reset()
+        toneArbiter.reset()
+
         _state.update {
             it.copy(
                 mode = IntercomMode.SEARCHING,
@@ -246,6 +272,8 @@ class IntercomController(
                 linkQuality = LinkQuality.UNKNOWN,
                 isMuted = false,
                 peerMuted = false,
+                pausedForCall = false,
+                lastRttMs = null,
                 authFeedback = null,
                 error = null,
             )
@@ -255,17 +283,56 @@ class IntercomController(
     }
 
     fun onServiceForegroundReady() {
-        // Stages 4-5 attach live audio pipeline & auto-reconnect loop here.
+        if (!isSessionRunning) return
+        sessionSetupJob?.cancel()
+        sessionSetupJob = scope.launch(Dispatchers.IO) {
+            val ready = audioPipeline?.ensurePlayoutReady() ?: true
+            if (!isSessionRunning) {
+                audioPipeline?.stopAll()
+                return@launch
+            }
+            if (!ready) {
+                isSessionRunning = false
+                transport?.stopAllEndpoints()
+                reportError(IntercomErrorReason.AUDIO_ROUTE_FAILED)
+                return@launch
+            }
+            startToneArbiterLoop()
+            scheduleReconnectSearch(immediate = true)
+        }
     }
 
     fun toggleMute() {
         val next = !_state.value.isMuted
         _state.update { it.copy(isMuted = next) }
+        audioPipeline?.setMuted(next)
+        activeEndpointId?.let { ep ->
+            if (linkStateMachine.handshakeOk) {
+                transport?.sendBytes(ep, ControlProtocol.encode(ControlMessage.MuteState(next)))
+            }
+        }
         log.event(if (next) DiagCode.INTERCOM_MUTE_ON else DiagCode.INTERCOM_MUTE_OFF)
     }
 
     fun endSession() {
+        isSessionRunning = false
+        sessionSetupJob?.cancel()
+        sessionSetupJob = null
+        reconnectJob?.cancel()
+        reconnectJob = null
+        supervisionJob?.cancel()
+        supervisionJob = null
+        toneArbiterJob?.cancel()
+        toneArbiterJob = null
+
+        toneArbiter.reset()
+        linkStateMachine.reset()
+        activeEndpointId = null
+        activeReconnectAttempt = null
+
         transport?.stopAllEndpoints()
+        audioPipeline?.stopAll()
+
         _state.update {
             it.copy(
                 mode = IntercomMode.IDLE,
@@ -309,23 +376,47 @@ class IntercomController(
     // ---- TransportListener callbacks ----
 
     override fun onEndpointFound(endpointId: String, endpointInfo: ByteArray) {
-        if (_state.value.mode != IntercomMode.FINDING && _state.value.mode != IntercomMode.AUTHENTICATING) return
-        val parsed = PairingCrypto.decodeEndpointInfo(endpointInfo) as? EndpointAdvertisingPayload.Visible ?: return
-        _state.update { st ->
-            val existing = st.visibleRiders.firstOrNull { it.endpointId == endpointId }
-            val updated = VisibleRider(
+        val st = _state.value
+        if (st.mode == IntercomMode.FINDING || st.mode == IntercomMode.AUTHENTICATING) {
+            val parsed = PairingCrypto.decodeEndpointInfo(endpointInfo) as? EndpointAdvertisingPayload.Visible ?: return
+            _state.update { cur ->
+                val existing = cur.visibleRiders.firstOrNull { it.endpointId == endpointId }
+                val updated = VisibleRider(
+                    endpointId = endpointId,
+                    displayName = parsed.displayName,
+                    blockedUntilMs = existing?.blockedUntilMs ?: 0L,
+                )
+                cur.copy(visibleRiders = cur.visibleRiders.filterNot { it.endpointId == endpointId } + updated)
+            }
+            return
+        }
+
+        if (isSessionRunning && st.mode == IntercomMode.SEARCHING && activeReconnectAttempt == null) {
+            val rec = PairingCrypto.decodeEndpointInfo(endpointInfo) as? EndpointAdvertisingPayload.Reconnect ?: return
+            val matchedPeer = findPeerByToken(rec.token) ?: return
+            if (!PairingCrypto.isInitiator(pairStore?.deviceIdHex().orEmpty(), matchedPeer.peerIdHex)) return
+
+            activeReconnectAttempt = ReconnectAttempt(
                 endpointId = endpointId,
-                displayName = parsed.displayName,
-                blockedUntilMs = existing?.blockedUntilMs ?: 0L,
+                peer = matchedPeer,
+                localNonce = PairingCrypto.randomBytes(PairingCrypto.NONCE_BYTES),
+                isInitiator = true,
             )
-            st.copy(visibleRiders = st.visibleRiders.filterNot { it.endpointId == endpointId } + updated)
+            transport?.stopDiscovery()
+            val myTokenInfo = PairingCrypto.encodeReconnectEndpointInfo(matchedPeer.pairKey)
+            transport?.requestConnection(myTokenInfo, endpointId) { ok ->
+                if (!ok && activeReconnectAttempt?.endpointId == endpointId) {
+                    handleSessionLinkDown()
+                }
+            }
         }
     }
 
     override fun onEndpointLost(endpointId: String) {
-        if (_state.value.mode != IntercomMode.FINDING && _state.value.mode != IntercomMode.AUTHENTICATING) return
-        _state.update { st ->
-            st.copy(visibleRiders = st.visibleRiders.filterNot { it.endpointId == endpointId })
+        if (_state.value.mode == IntercomMode.FINDING || _state.value.mode == IntercomMode.AUTHENTICATING) {
+            _state.update { st ->
+                st.copy(visibleRiders = st.visibleRiders.filterNot { it.endpointId == endpointId })
+            }
         }
     }
 
@@ -354,6 +445,35 @@ class IntercomController(
                 val activeJoiner = joinerAttempt
                 if (activeJoiner != null && activeJoiner.endpointId == endpointId) {
                     activeJoiner.authBind = authBind.copyOf()
+                    transport?.acceptConnection(endpointId)
+                } else {
+                    transport?.rejectConnection(endpointId)
+                }
+            }
+            IntercomMode.SEARCHING -> {
+                if (!isSessionRunning) {
+                    transport?.rejectConnection(endpointId)
+                    return
+                }
+                val existing = activeReconnectAttempt
+                if (!isIncomingConnection && existing != null && existing.endpointId == endpointId) {
+                    existing.authBind = authBind.copyOf()
+                    transport?.acceptConnection(endpointId)
+                } else if (isIncomingConnection && existing == null && activeEndpointId == null) {
+                    val rec = PairingCrypto.decodeEndpointInfo(endpointInfo) as? EndpointAdvertisingPayload.Reconnect
+                    val matched = rec?.let { findPeerByToken(it.token) }
+                    if (matched == null) {
+                        transport?.rejectConnection(endpointId)
+                        return
+                    }
+                    val respAttempt = ReconnectAttempt(
+                        endpointId = endpointId,
+                        peer = matched,
+                        localNonce = PairingCrypto.randomBytes(PairingCrypto.NONCE_BYTES),
+                        isInitiator = false,
+                        authBind = authBind.copyOf(),
+                    )
+                    activeReconnectAttempt = respAttempt
                     transport?.acceptConnection(endpointId)
                 } else {
                     transport?.rejectConnection(endpointId)
@@ -396,6 +516,27 @@ class IntercomController(
             } else {
                 _state.update { it.copy(authFeedback = "Verifying password...") }
             }
+            return
+        }
+
+        val rec = activeReconnectAttempt
+        if (isSessionRunning && rec != null && rec.endpointId == endpointId) {
+            if (!success) {
+                handleSessionLinkDown()
+                return
+            }
+            linkStateMachine.onTransportConnected()
+            if (!rec.isInitiator) {
+                val store = pairStore ?: return
+                val challenge = ControlMessage.HelloChallenge(
+                    isReconnect = true,
+                    senderId = store.deviceIdBytes(),
+                    senderName = _state.value.displayName,
+                    nonce = rec.localNonce,
+                    salt = ByteArray(0),
+                )
+                transport?.sendBytes(endpointId, ControlProtocol.encode(challenge))
+            }
         }
     }
 
@@ -412,11 +553,19 @@ class IntercomController(
                     authFeedback = "Disconnected during pairing",
                 )
             }
+            return
+        }
+
+        if (isSessionRunning && (activeEndpointId == endpointId || activeReconnectAttempt?.endpointId == endpointId)) {
+            if (linkStateMachine.onTransportDisconnected()) {
+                onLinkLostTransition()
+            }
+            handleSessionLinkDown()
         }
     }
 
     override fun onBandwidthChanged(endpointId: String, quality: LinkQuality) {
-        if (_state.value.isSessionActive) {
+        if (isSessionRunning && (endpointId == activeEndpointId || endpointId == activeReconnectAttempt?.endpointId)) {
             _state.update { it.copy(linkQuality = quality) }
             log.event(DiagCode.INTERCOM_BW_CHANGED)
         }
@@ -425,25 +574,335 @@ class IntercomController(
     override fun onBytesReceived(endpointId: String, bytes: ByteArray) {
         val msg = ControlProtocol.decode(bytes) ?: return
         when (msg) {
-            is ControlMessage.HelloChallenge -> handleHelloChallenge(endpointId, msg)
-            is ControlMessage.ProofJ -> handleProofJ(endpointId, msg)
-            is ControlMessage.ProofH -> handleProofH(endpointId, msg)
-            is ControlMessage.Reject -> handleReject(endpointId, msg)
-            is ControlMessage.Heartbeat,
-            is ControlMessage.Ping,
-            is ControlMessage.Pong,
-            is ControlMessage.MuteState -> Unit // Wired in Stage 4
+            is ControlMessage.HelloChallenge -> {
+                if (msg.isReconnect) handleReconnectChallenge(endpointId, msg)
+                else handleHelloChallenge(endpointId, msg)
+            }
+            is ControlMessage.ProofJ -> {
+                if (msg.isReconnect) handleReconnectProofJ(endpointId, msg)
+                else handleProofJ(endpointId, msg)
+            }
+            is ControlMessage.ProofH -> {
+                if (msg.isReconnect) handleReconnectProofH(endpointId, msg)
+                else handleProofH(endpointId, msg)
+            }
+            is ControlMessage.Reject -> {
+                if (isSessionRunning && activeReconnectAttempt?.endpointId == endpointId) {
+                    handleSessionLinkDown()
+                } else {
+                    handleReject(endpointId, msg)
+                }
+            }
+            is ControlMessage.Heartbeat -> {
+                if (isSessionRunning && endpointId == activeEndpointId) {
+                    _state.update { it.copy(peerMuted = msg.muted) }
+                    val becameUp = linkStateMachine.onHeartbeatReceived(nowMonoMs())
+                    if (becameUp) {
+                        onLinkUpTransition()
+                    }
+                }
+            }
+            is ControlMessage.Ping -> {
+                if (isSessionRunning && endpointId == activeEndpointId) {
+                    val pong = ControlMessage.Pong(msg.seq, msg.sentMonoMs)
+                    transport?.sendBytes(endpointId, ControlProtocol.encode(pong))
+                }
+            }
+            is ControlMessage.Pong -> {
+                if (isSessionRunning && endpointId == activeEndpointId) {
+                    val rtt = (nowMonoMs() - msg.echoMonoMs).coerceAtLeast(0L)
+                    _state.update { it.copy(lastRttMs = rtt) }
+                    log.event(DiagCode.INTERCOM_PING_RTT, Outcome.OK, rtt)
+                }
+            }
+            is ControlMessage.MuteState -> {
+                if (isSessionRunning && endpointId == activeEndpointId) {
+                    _state.update { it.copy(peerMuted = msg.muted) }
+                }
+            }
         }
     }
 
     override fun onStreamReceived(endpointId: String, stream: InputStream) {
-        runCatching { stream.close() }
+        if (!isSessionRunning || endpointId != activeEndpointId || !linkStateMachine.handshakeOk) {
+            runCatching { stream.close() }
+            return
+        }
+        audioPipeline?.startRxStream(
+            input = stream,
+            onPeerMutedChanged = { muted -> _state.update { it.copy(peerMuted = muted) } },
+            onStreamError = {
+                if (isSessionRunning && endpointId == activeEndpointId) {
+                    if (linkStateMachine.onStreamFailed()) {
+                        onLinkLostTransition()
+                    }
+                    handleSessionLinkDown()
+                }
+            },
+        )
     }
 
-    // ---- Handshake handlers ----
+    // ---- Session Supervision & Audio Helpers ----
+
+    private fun startToneArbiterLoop() {
+        toneArbiterJob?.cancel()
+        toneArbiterJob = scope.launch {
+            while (isSessionRunning) {
+                delay(500L)
+                if (!isSessionRunning) break
+                if (linkStateMachine.evaluateTimeout(nowMonoMs())) {
+                    onLinkLostTransition()
+                    handleSessionLinkDown()
+                } else if (linkStateMachine.isStalledBeforeUp(nowMonoMs())) {
+                    handleSessionLinkDown()
+                }
+                deliverDueTone()
+            }
+        }
+    }
+
+    private fun deliverDueTone() {
+        if (!isSessionRunning || _state.value.pausedForCall) return
+        val tone = toneArbiter.evaluate(nowMonoMs()) ?: return
+        audioPipeline?.enqueueLocalTone(tone)
+        log.event(
+            if (tone == IntercomTone.CONNECT) DiagCode.INTERCOM_TONE_CONNECT
+            else DiagCode.INTERCOM_TONE_DISCONNECT,
+        )
+    }
+
+    private fun onLinkUpTransition() {
+        reconnectFailureStreak = 0
+        log.event(DiagCode.INTERCOM_LINK_UP)
+        _state.update {
+            it.copy(
+                mode = IntercomMode.CONNECTED,
+                activePeerName = activeReconnectAttempt?.peer?.peerName ?: it.activePeerName,
+            )
+        }
+        toneArbiter.onLinkState(true)
+        deliverDueTone()
+    }
+
+    private fun onLinkLostTransition() {
+        log.event(DiagCode.INTERCOM_LINK_DOWN, Outcome.REJECTED)
+        toneArbiter.onLinkState(false)
+        deliverDueTone()
+    }
+
+    private fun startSupervisionAndStreams(endpointId: String) {
+        activeEndpointId = endpointId
+        supervisionJob?.cancel()
+        audioPipeline?.setMuted(_state.value.isMuted)
+        audioPipeline?.startTxStream(
+            sendStream = { input -> transport?.sendStream(endpointId, input) },
+            onStreamError = {
+                if (isSessionRunning && activeEndpointId == endpointId) {
+                    if (linkStateMachine.onStreamFailed()) {
+                        onLinkLostTransition()
+                    }
+                    handleSessionLinkDown()
+                }
+            },
+        )
+
+        supervisionJob = scope.launch {
+            var hbSeq = 0
+            var pingSeq = 0
+            var lastPingAt = nowMonoMs()
+            // Send immediate first HB right away so peer hits >=2 HBs quickly.
+            while (isSessionRunning && activeEndpointId == endpointId) {
+                val muted = _state.value.isMuted
+                transport?.sendBytes(endpointId, ControlProtocol.encode(ControlMessage.Heartbeat(hbSeq++, muted)))
+                val now = nowMonoMs()
+                if (now - lastPingAt >= LinkStateMachine.PING_INTERVAL_MS) {
+                    lastPingAt = now
+                    transport?.sendBytes(endpointId, ControlProtocol.encode(ControlMessage.Ping(pingSeq++, now)))
+                }
+                delay(LinkStateMachine.HEARTBEAT_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun handleSessionLinkDown() {
+        if (!isSessionRunning) return
+        supervisionJob?.cancel()
+        supervisionJob = null
+        activeEndpointId = null
+        activeReconnectAttempt = null
+        linkStateMachine.reset()
+        audioPipeline?.stopStreamsKeepPlayout()
+        transport?.stopAllEndpoints()
+
+        val peerName = pairStore?.listRiders()?.firstOrNull()?.peerName ?: _state.value.activePeerName
+        _state.update {
+            it.copy(
+                mode = IntercomMode.SEARCHING,
+                activePeerName = peerName,
+                linkQuality = LinkQuality.UNKNOWN,
+                peerMuted = false,
+                lastRttMs = null,
+            )
+        }
+        scheduleReconnectSearch(immediate = false)
+    }
+
+    private fun scheduleReconnectSearch(immediate: Boolean) {
+        if (!isSessionRunning) return
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            if (!immediate) {
+                val backoffMs = backoffMillisForAttempt(reconnectFailureStreak)
+                reconnectFailureStreak++
+                log.event(DiagCode.INTERCOM_RECONNECT_ATTEMPT)
+                delay(backoffMs)
+            }
+            if (!isSessionRunning || activeEndpointId != null) return@launch
+
+            val store = pairStore ?: return@launch
+            val peer = store.allStoredRiders().firstOrNull() ?: return@launch
+            val isInit = PairingCrypto.isInitiator(store.deviceIdHex(), peer.peerIdHex)
+
+            if (isInit) {
+                transport?.startDiscovery()
+            } else {
+                var currentBucket = Math.floorDiv(System.currentTimeMillis(), PairingCrypto.RECONNECT_BUCKET_MS)
+                transport?.startAdvertising(PairingCrypto.encodeReconnectEndpointInfo(peer.pairKey))
+                while (isSessionRunning && _state.value.mode == IntercomMode.SEARCHING && activeReconnectAttempt == null) {
+                    delay(60_000L)
+                    val nextBucket = Math.floorDiv(System.currentTimeMillis(), PairingCrypto.RECONNECT_BUCKET_MS)
+                    if (nextBucket != currentBucket && activeReconnectAttempt == null &&
+                        _state.value.mode == IntercomMode.SEARCHING
+                    ) {
+                        currentBucket = nextBucket
+                        transport?.stopAdvertising()
+                        transport?.startAdvertising(PairingCrypto.encodeReconnectEndpointInfo(peer.pairKey))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun findPeerByToken(token: ByteArray): StoredPairedRider? {
+        val store = pairStore ?: return null
+        val now = System.currentTimeMillis()
+        val all = store.allStoredRiders()
+        var match: StoredPairedRider? = null
+        for (rider in all) {
+            if (match == null && PairingCrypto.matchesAdvToken(rider.pairKey, token, now)) {
+                match = rider
+            } else {
+                PairingCrypto.wipe(rider.pairKey)
+            }
+        }
+        return match
+    }
+
+    private fun handleReconnectChallenge(endpointId: String, msg: ControlMessage.HelloChallenge) {
+        val attempt = activeReconnectAttempt ?: return
+        val store = pairStore ?: return
+        if (attempt.endpointId != endpointId || !attempt.isInitiator || !isSessionRunning) return
+        val peerIdHex = PairingCrypto.bytesToHex(msg.senderId)
+        val storedPeer = store.getRider(peerIdHex)
+        if (storedPeer == null) {
+            transport?.sendBytes(endpointId, ControlProtocol.encode(ControlMessage.Reject(RejectReason.UNKNOWN_PEER)))
+            handleSessionLinkDown()
+            return
+        }
+        try {
+            attempt.remoteNonce = msg.nonce.copyOf()
+            val proofInit = PairingCrypto.computeReconnectProofInit(
+                pairKey = storedPeer.pairKey,
+                initId = store.deviceIdBytes(),
+                respId = msg.senderId,
+                initNonce = attempt.localNonce,
+                respNonce = msg.nonce,
+                authBind = attempt.authBind,
+            )
+            val out = ControlMessage.ProofJ(
+                isReconnect = true,
+                senderId = store.deviceIdBytes(),
+                senderName = _state.value.displayName,
+                nonce = attempt.localNonce,
+                mac = proofInit,
+            )
+            transport?.sendBytes(endpointId, ControlProtocol.encode(out))
+        } finally {
+            PairingCrypto.wipe(storedPeer.pairKey)
+        }
+    }
+
+    private fun handleReconnectProofJ(endpointId: String, msg: ControlMessage.ProofJ) {
+        val attempt = activeReconnectAttempt ?: return
+        val store = pairStore ?: return
+        if (attempt.endpointId != endpointId || attempt.isInitiator || !isSessionRunning) return
+        val peerIdHex = PairingCrypto.bytesToHex(msg.senderId)
+        val storedPeer = store.getRider(peerIdHex)
+        if (storedPeer == null) {
+            transport?.sendBytes(endpointId, ControlProtocol.encode(ControlMessage.Reject(RejectReason.UNKNOWN_PEER)))
+            handleSessionLinkDown()
+            return
+        }
+        try {
+            val expectedInit = PairingCrypto.computeReconnectProofInit(
+                pairKey = storedPeer.pairKey,
+                initId = msg.senderId,
+                respId = store.deviceIdBytes(),
+                initNonce = msg.nonce,
+                respNonce = attempt.localNonce,
+                authBind = attempt.authBind,
+            )
+            if (!PairingCrypto.constantTimeEquals(expectedInit, msg.mac)) {
+                transport?.sendBytes(endpointId, ControlProtocol.encode(ControlMessage.Reject(RejectReason.BAD_PROOF)))
+                handleSessionLinkDown()
+                return
+            }
+            val proofResp = PairingCrypto.computeReconnectProofResp(
+                pairKey = storedPeer.pairKey,
+                respId = store.deviceIdBytes(),
+                initId = msg.senderId,
+                respNonce = attempt.localNonce,
+                initNonce = msg.nonce,
+                authBind = attempt.authBind,
+            )
+            transport?.sendBytes(endpointId, ControlProtocol.encode(ControlMessage.ProofH(true, proofResp)))
+            transport?.stopAdvertising()
+            linkStateMachine.onHandshakeVerified(nowMonoMs())
+            startSupervisionAndStreams(endpointId)
+        } finally {
+            PairingCrypto.wipe(storedPeer.pairKey)
+        }
+    }
+
+    private fun handleReconnectProofH(endpointId: String, msg: ControlMessage.ProofH) {
+        val attempt = activeReconnectAttempt ?: return
+        val store = pairStore ?: return
+        if (attempt.endpointId != endpointId || !attempt.isInitiator || !isSessionRunning) return
+        val respNonce = attempt.remoteNonce ?: return
+        val storedPeer = store.getRider(attempt.peer.peerIdHex) ?: return
+        try {
+            val expectedResp = PairingCrypto.computeReconnectProofResp(
+                pairKey = storedPeer.pairKey,
+                respId = PairingCrypto.hexToBytes(storedPeer.peerIdHex),
+                initId = store.deviceIdBytes(),
+                respNonce = respNonce,
+                initNonce = attempt.localNonce,
+                authBind = attempt.authBind,
+            )
+            if (!PairingCrypto.constantTimeEquals(expectedResp, msg.mac)) {
+                handleSessionLinkDown()
+                return
+            }
+            linkStateMachine.onHandshakeVerified(nowMonoMs())
+            startSupervisionAndStreams(endpointId)
+        } finally {
+            PairingCrypto.wipe(storedPeer.pairKey)
+        }
+    }
+
+    // ---- First-Pair Handshake Handlers ----
 
     private fun handleHelloChallenge(endpointId: String, msg: ControlMessage.HelloChallenge) {
-        if (msg.isReconnect) return
         val attempt = joinerAttempt ?: return
         val store = pairStore ?: return
         if (attempt.endpointId != endpointId || _state.value.mode != IntercomMode.AUTHENTICATING) return
@@ -483,7 +942,6 @@ class IntercomController(
     }
 
     private fun handleProofJ(endpointId: String, msg: ControlMessage.ProofJ) {
-        if (msg.isReconnect) return
         if (_state.value.mode != IntercomMode.VISIBLE) return
         val attempt = hostAttempts[endpointId] ?: return
         val pwChars = pendingHostPassword ?: return
@@ -599,7 +1057,6 @@ class IntercomController(
     }
 
     private fun handleProofH(endpointId: String, msg: ControlMessage.ProofH) {
-        if (msg.isReconnect) return
         val attempt = joinerAttempt ?: return
         val store = pairStore ?: return
         if (attempt.endpointId != endpointId || _state.value.mode != IntercomMode.AUTHENTICATING) return
@@ -726,6 +1183,15 @@ class IntercomController(
         log.event(DiagCode.INTERCOM_ERROR, Outcome.REJECTED)
     }
 
+    companion object {
+        fun backoffMillisForAttempt(attemptIndex: Int): Long = when (attemptIndex) {
+            0 -> 1_000L
+            1 -> 2_000L
+            2 -> 3_000L
+            else -> 5_000L
+        }
+    }
+
     private data class LockoutRecord(val streak: Int, val lockedUntilMs: Long)
 
     private data class HostPairAttempt(
@@ -733,6 +1199,15 @@ class IntercomController(
         val authBind: ByteArray,
         val hostNonce: ByteArray,
         val salt: ByteArray,
+    )
+
+    private data class ReconnectAttempt(
+        val endpointId: String,
+        val peer: StoredPairedRider,
+        val localNonce: ByteArray,
+        val isInitiator: Boolean,
+        var authBind: ByteArray = ByteArray(0),
+        var remoteNonce: ByteArray? = null,
     )
 
     private class JoinerPairAttempt(

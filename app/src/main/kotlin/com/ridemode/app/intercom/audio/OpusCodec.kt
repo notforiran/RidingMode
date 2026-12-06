@@ -24,7 +24,8 @@ class ConcentusOpusCodec : VoiceCodec {
         const val COMPLEXITY = 5
     }
 
-    private val lock = Any()
+    private val encLock = Any()
+    private val decLock = Any()
     private val encoder = OpusEncoder(SAMPLE_RATE, CHANNELS, OpusApplication.OPUS_APPLICATION_VOIP).apply {
         bitrate = BITRATE_BPS
         complexity = COMPLEXITY
@@ -36,7 +37,7 @@ class ConcentusOpusCodec : VoiceCodec {
 
     override fun encode(pcm: ShortArray): ByteArray {
         require(pcm.size == FRAME_SAMPLES) { "Expected $FRAME_SAMPLES samples, got ${pcm.size}" }
-        synchronized(lock) {
+        synchronized(encLock) {
             val len = encoder.encode(pcm, 0, FRAME_SAMPLES, encodeBuf, 0, encodeBuf.size)
             return encodeBuf.copyOf(len)
         }
@@ -44,7 +45,7 @@ class ConcentusOpusCodec : VoiceCodec {
 
     override fun decode(opus: ByteArray): ShortArray {
         val out = ShortArray(FRAME_SAMPLES)
-        synchronized(lock) {
+        synchronized(decLock) {
             decoder.decode(opus, 0, opus.size, out, 0, FRAME_SAMPLES, false)
         }
         return out
@@ -52,15 +53,17 @@ class ConcentusOpusCodec : VoiceCodec {
 
     override fun decodePlc(): ShortArray {
         val out = ShortArray(FRAME_SAMPLES)
-        synchronized(lock) {
+        synchronized(decLock) {
             decoder.decode(null, 0, 0, out, 0, FRAME_SAMPLES, false)
         }
         return out
     }
 
     override fun reset() {
-        synchronized(lock) {
+        synchronized(encLock) {
             encoder.resetState()
+        }
+        synchronized(decLock) {
             decoder.resetState()
         }
     }
