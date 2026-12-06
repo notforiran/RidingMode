@@ -22,6 +22,7 @@ import com.ridemode.app.intercom.diag.IntercomLog
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Manages Bluetooth SCO/BLE headset communication routing (§8.1).
@@ -184,7 +185,7 @@ class AudioRouteManager(
     private fun tryAcquireLegacySco(): Boolean {
         if (audioManager.isBluetoothScoOn) return true
         val latch = CountDownLatch(1)
-        @Volatile var connected = false
+        val connected = AtomicBoolean(false)
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 if (isInitialStickyBroadcast) return
@@ -198,7 +199,7 @@ class AudioRouteManager(
                             audioManager.isBluetoothScoOn = true
                         } catch (_: Exception) {
                         }
-                        connected = true
+                        connected.set(true)
                         latch.countDown()
                     }
                     AudioManager.SCO_AUDIO_STATE_ERROR -> {
@@ -211,7 +212,7 @@ class AudioRouteManager(
             appContext.registerReceiver(receiver, IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED))
             audioManager.startBluetoothSco()
             latch.await(3_500L, TimeUnit.MILLISECONDS)
-            if (connected || audioManager.isBluetoothScoOn) {
+            if (connected.get() || audioManager.isBluetoothScoOn) {
                 audioManager.isBluetoothScoOn = true
                 true
             } else {
