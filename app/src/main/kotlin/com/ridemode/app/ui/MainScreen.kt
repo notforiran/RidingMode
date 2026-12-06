@@ -26,6 +26,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -39,10 +41,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.ridemode.app.R
 import com.ridemode.app.audio.AudioRouteState
 import com.ridemode.app.permissions.PermissionStatus
 import com.ridemode.app.settings.CallVoiceCapability
@@ -59,6 +63,7 @@ fun MainScreen(
     onOpenSettings: () -> Unit,
     onOpenDiagnostics: () -> Unit,
     onOpenOnboarding: () -> Unit,
+    onOpenIntercom: () -> Unit = {},
 ) {
     var showCommandsHelp by remember { mutableStateOf(false) }
 
@@ -114,13 +119,23 @@ fun MainScreen(
             .padding(horizontal = 20.dp, vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // Header with natural title + small "?" commands button
+        // Header with Intercom headphone icon + natural title + small "?" commands button
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Spacer(Modifier.size(40.dp))
+            IconButton(
+                onClick = onOpenIntercom,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_intercom_headset),
+                    contentDescription = "Rider Intercom",
+                    tint = RideColors.BlueAccent,
+                    modifier = Modifier.size(26.dp),
+                )
+            }
             Text(
                 text = "Ride Mode",
                 fontSize = 20.sp,
@@ -132,7 +147,7 @@ fun MainScreen(
                 shape = CircleShape,
                 border = BorderStroke(1.dp, RideColors.BlueAccent.copy(alpha = 0.65f)),
                 contentPadding = PaddingValues(0.dp),
-                modifier = Modifier.size(40.dp),
+                modifier = Modifier.size(48.dp),
             ) {
                 Text(
                     text = "?",

@@ -77,5 +77,8 @@ dependencies {
         artifact { type = "aar" }
     }
 
+    implementation(libs.play.services.nearby)
+    implementation(libs.concentus)
+
     testImplementation(libs.junit)
 }

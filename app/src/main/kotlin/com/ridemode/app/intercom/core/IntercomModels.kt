@@ -1,0 +1,62 @@
+package com.ridemode.app.intercom.core
+
+enum class IntercomMode {
+    IDLE,
+    VISIBLE,
+    FINDING,
+    AUTHENTICATING,
+    CONNECTED,
+    SEARCHING,
+    ERROR,
+}
+
+enum class IntercomErrorReason(val message: String, val fixLabel: String) {
+    EARBUDS_NOT_CONNECTED("Connect your earbuds first", "Bluetooth Settings"),
+    PERMISSION_MISSING("Required Intercom permissions are missing", "Grant Permissions"),
+    LOCATION_OFF("Location services must be enabled for Nearby discovery", "Open Location Settings"),
+    PLAY_SERVICES_MISSING("Google Play Services is missing or outdated", "Check Play Services"),
+    BLUETOOTH_OFF("Bluetooth is turned off", "Open Bluetooth Settings"),
+    AUDIO_ROUTE_FAILED("Could not open Bluetooth headset audio channel", "Bluetooth Settings"),
+}
+
+enum class LinkQuality(val label: String) {
+    UNKNOWN("Unknown"),
+    LOW("Low (Bluetooth)"),
+    MEDIUM("Medium"),
+    HIGH("High (Wi-Fi)"),
+}
+
+data class PairedRider(
+    val peerIdHex: String,
+    val peerName: String,
+    val pairedAtMs: Long,
+)
+
+data class VisibleRider(
+    val endpointId: String,
+    val displayName: String,
+    val blockedUntilMs: Long = 0L,
+)
+
+data class IntercomState(
+    val mode: IntercomMode = IntercomMode.IDLE,
+    val displayName: String = "Rider-0000",
+    val visibleRemainingSec: Int = 0,
+    val visibleFailedAttempts: Int = 0,
+    val visibleRiders: List<VisibleRider> = emptyList(),
+    val pairedRiders: List<PairedRider> = emptyList(),
+    val activePeerName: String? = null,
+    val linkQuality: LinkQuality = LinkQuality.UNKNOWN,
+    val isMuted: Boolean = false,
+    val peerMuted: Boolean = false,
+    val pausedForCall: Boolean = false,
+    val authFeedback: String? = null,
+    val lastRttMs: Long? = null,
+    val error: IntercomErrorReason? = null,
+    val loopbackActive: Boolean = false,
+) {
+    val isSessionActive: Boolean
+        get() = mode == IntercomMode.CONNECTED ||
+            mode == IntercomMode.SEARCHING ||
+            mode == IntercomMode.AUTHENTICATING && activePeerName != null
+}

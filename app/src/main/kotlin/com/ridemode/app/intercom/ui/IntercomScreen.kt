@@ -1,0 +1,480 @@
+package com.ridemode.app.intercom.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.ridemode.app.intercom.core.IntercomErrorReason
+import com.ridemode.app.intercom.core.IntercomMode
+import com.ridemode.app.intercom.core.IntercomState
+import com.ridemode.app.intercom.core.VisibleRider
+import com.ridemode.app.intercom.permissions.IntercomPreconditions
+import com.ridemode.app.ui.RideColors
+
+@Composable
+fun IntercomScreen(
+    viewModel: IntercomViewModel,
+    preconditions: IntercomPreconditions,
+    onBack: () -> Unit,
+    onRequestPermissions: () -> Unit,
+    onOpenLocationSettings: () -> Unit,
+    onOpenBluetoothSettings: () -> Unit,
+    onOpenLoopbackDebug: (() -> Unit)? = null,
+) {
+    val st by viewModel.state.collectAsState()
+    var showVisiblePasswordDialog by remember { mutableStateOf(false) }
+    var selectedRiderForPair by remember { mutableStateOf<VisibleRider?>(null) }
+
+    if (showVisiblePasswordDialog) {
+        SetVisibilityPasswordDialog(
+            onDismiss = { showVisiblePasswordDialog = false },
+            onConfirm = { pw ->
+                showVisiblePasswordDialog = false
+                viewModel.startVisible(pw)
+            },
+        )
+    }
+
+    selectedRiderForPair?.let { target ->
+        EnterPairPasswordDialog(
+            riderName = target.displayName,
+            feedback = st.authFeedback,
+            verifying = st.mode == IntercomMode.AUTHENTICATING,
+            onDismiss = { selectedRiderForPair = null },
+            onConnect = { pw -> viewModel.pairWithRider(target.endpointId, pw) },
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RideColors.Background)
+            .systemBarsPadding()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
+            .padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Rider Intercom", fontSize = 23.sp, fontWeight = FontWeight.Bold, color = RideColors.TextPrimary)
+            TextButton(onClick = onBack) { Text("Back", color = RideColors.BlueAccent, fontSize = 16.sp) }
+        }
+
+        // Permission / environment error banner
+        val blocking = st.error ?: preconditions.firstBlockingError(requireEarbuds = false)
+        if (blocking != null) {
+            ErrorBanner(
+                reason = blocking,
+                onFix = {
+                    when (blocking) {
+                        IntercomErrorReason.PERMISSION_MISSING -> onRequestPermissions()
+                        IntercomErrorReason.LOCATION_OFF -> onOpenLocationSettings()
+                        IntercomErrorReason.BLUETOOTH_OFF,
+                        IntercomErrorReason.EARBUDS_NOT_CONNECTED,
+                        IntercomErrorReason.AUDIO_ROUTE_FAILED -> onOpenBluetoothSettings()
+                        IntercomErrorReason.PLAY_SERVICES_MISSING -> onRequestPermissions()
+                    }
+                    viewModel.clearError()
+                },
+            )
+        }
+
+        if (!preconditions.allPermissionsGranted) {
+            Surface(color = RideColors.Surface, shape = RoundedCornerShape(12.dp)) {
+                Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Permissions Needed", fontWeight = FontWeight.SemiBold, color = RideColors.AmberWait)
+                    preconditions.permissions.filterNot { it.granted }.forEach { item ->
+                        Text("• ${item.title}: ${item.reason}", fontSize = 12.sp, color = RideColors.TextSecondary)
+                    }
+                    Button(onClick = onRequestPermissions, modifier = Modifier.fillMaxWidth()) {
+                        Text("Grant Intercom Permissions")
+                    }
+                }
+            }
+        }
+
+        when {
+            st.isSessionActive -> SessionView(
+                state = st,
+                onToggleMute = { viewModel.toggleMute() },
+                onEndSession = { viewModel.endSession() },
+            )
+            st.mode == IntercomMode.VISIBLE -> VisibleView(
+                remainingSec = st.visibleRemainingSec,
+                failedAttempts = st.visibleFailedAttempts,
+                onStop = { viewModel.stopVisible() },
+            )
+            st.mode == IntercomMode.FINDING || st.mode == IntercomMode.AUTHENTICATING -> FindingView(
+                riders = st.visibleRiders,
+                onSelect = { selectedRiderForPair = it },
+                onStop = { viewModel.stopFinding() },
+            )
+            else -> IdleView(
+                state = st,
+                onNameChange = { viewModel.setDisplayName(it) },
+                onMakeVisible = { showVisiblePasswordDialog = true },
+                onFindRiders = { viewModel.startFinding() },
+                onForget = { viewModel.forgetRider(it) },
+                onToggleSession = { enabled -> if (enabled) viewModel.startSession() else viewModel.endSession() },
+                onOpenLoopbackDebug = onOpenLoopbackDebug,
+            )
+        }
+    }
+}
+
+@Composable
+private fun IdleView(
+    state: IntercomState,
+    onNameChange: (String) -> Unit,
+    onMakeVisible: () -> Unit,
+    onFindRiders: () -> Unit,
+    onForget: (String) -> Unit,
+    onToggleSession: (Boolean) -> Unit,
+    onOpenLoopbackDebug: (() -> Unit)?,
+) {
+    Surface(color = RideColors.Surface, shape = RoundedCornerShape(14.dp)) {
+        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Your Rider Name", fontWeight = FontWeight.SemiBold, color = RideColors.TextPrimary)
+            OutlinedTextField(
+                value = state.displayName,
+                onValueChange = { onNameChange(it.take(16)) },
+                singleLine = true,
+                label = { Text("Display name (max 16 chars)") },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(
+                    onClick = onMakeVisible,
+                    colors = ButtonDefaults.buttonColors(containerColor = RideColors.BlueStart, contentColor = Color.White),
+                    modifier = Modifier.weight(1f).height(52.dp),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text("Make me visible", fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = onFindRiders,
+                    border = BorderStroke(1.dp, RideColors.BlueAccent),
+                    modifier = Modifier.weight(1f).height(52.dp),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text("Find riders", color = RideColors.BlueAccent, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+
+    Surface(color = RideColors.Surface, shape = RoundedCornerShape(14.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Intercom session", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = RideColors.TextPrimary)
+                Text(
+                    if (state.pairedRiders.isEmpty()) "Pair with a rider first to enable"
+                    else "Auto-connects to ${state.pairedRiders.first().peerName}",
+                    fontSize = 13.sp,
+                    color = RideColors.TextSecondary,
+                )
+            }
+            Switch(
+                checked = state.isSessionActive,
+                onCheckedChange = onToggleSession,
+                enabled = state.pairedRiders.isNotEmpty(),
+            )
+        }
+    }
+
+    Surface(color = RideColors.Surface, shape = RoundedCornerShape(14.dp)) {
+        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Paired riders", fontWeight = FontWeight.SemiBold, color = RideColors.TextPrimary)
+            if (state.pairedRiders.isEmpty()) {
+                Text("No paired riders yet.", fontSize = 13.sp, color = RideColors.TextSecondary)
+            } else {
+                state.pairedRiders.forEach { peer ->
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("• ${peer.peerName}", color = RideColors.TextPrimary, fontSize = 15.sp)
+                        TextButton(onClick = { onForget(peer.peerIdHex) }) {
+                            Text("Forget", color = RideColors.RedStop)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (onOpenLoopbackDebug != null) {
+        OutlinedButton(
+            onClick = onOpenLoopbackDebug,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Audio Loopback Test (Debug)", color = RideColors.TextSecondary)
+        }
+    }
+}
+
+@Composable
+private fun VisibleView(remainingSec: Int, failedAttempts: Int, onStop: () -> Unit) {
+    val mins = remainingSec / 60
+    val secs = remainingSec % 60
+    val formatted = "%d:%02d".format(mins, secs)
+    Surface(
+        color = RideColors.Surface,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, RideColors.BlueStart),
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text("Visible for $formatted", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = RideColors.BlueAccent)
+            Text(
+                "Ask your riding partner to tap 'Find riders' and enter your password.",
+                fontSize = 13.sp,
+                color = RideColors.TextSecondary,
+            )
+            if (failedAttempts > 0) {
+                Text("Failed attempts: $failedAttempts / 5", fontSize = 12.sp, color = RideColors.AmberWait)
+            }
+            Button(
+                onClick = onStop,
+                colors = ButtonDefaults.buttonColors(containerColor = RideColors.RedStop, contentColor = Color.White),
+                modifier = Modifier.fillMaxWidth().height(50.dp),
+            ) {
+                Text("Stop", fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun FindingView(
+    riders: List<VisibleRider>,
+    onSelect: (VisibleRider) -> Unit,
+    onStop: () -> Unit,
+) {
+    Surface(color = RideColors.Surface, shape = RoundedCornerShape(14.dp)) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Searching for visible riders...", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = RideColors.BlueAccent)
+            if (riders.isEmpty()) {
+                Text("No visible riders found nearby yet.", fontSize = 13.sp, color = RideColors.TextSecondary)
+            } else {
+                riders.forEach { r ->
+                    Surface(
+                        color = RideColors.SurfaceVariant,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().clickable { onSelect(r) },
+                    ) {
+                        Text(
+                            text = r.displayName,
+                            modifier = Modifier.padding(14.dp),
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = RideColors.TextPrimary,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            OutlinedButton(onClick = onStop, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                Text("Cancel", color = RideColors.TextPrimary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SessionView(
+    state: IntercomState,
+    onToggleMute: () -> Unit,
+    onEndSession: () -> Unit,
+) {
+    val peer = state.activePeerName ?: "Rider"
+    val statusLine = when {
+        state.pausedForCall -> "PAUSED FOR CALL"
+        state.mode == IntercomMode.CONNECTED -> "CONNECTED"
+        state.mode == IntercomMode.SEARCHING -> "SEARCHING FOR $peer"
+        else -> "STARTING"
+    }
+    Surface(
+        color = RideColors.Surface,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, if (state.mode == IntercomMode.CONNECTED) RideColors.BlueAccent else RideColors.AmberWait),
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = statusLine,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = if (state.mode == IntercomMode.CONNECTED) RideColors.BlueAccent else RideColors.AmberWait,
+            )
+            Text("Peer: $peer${if (state.peerMuted) " (muted)" else ""}", fontSize = 15.sp, color = RideColors.TextPrimary)
+            Text(
+                "Link quality: ${state.linkQuality.label}${state.lastRttMs?.let { " · RTT ${it}ms" } ?: ""}",
+                fontSize = 13.sp,
+                color = RideColors.TextSecondary,
+            )
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = onToggleMute,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (state.isMuted) RideColors.AmberWait else RideColors.BlueStart,
+                    contentColor = Color.White,
+                ),
+                modifier = Modifier.fillMaxWidth().height(64.dp),
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Text(if (state.isMuted) "UNMUTE MIC" else "MUTE MIC", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            }
+            Button(
+                onClick = onEndSession,
+                colors = ButtonDefaults.buttonColors(containerColor = RideColors.RedStop, contentColor = Color.White),
+                modifier = Modifier.fillMaxWidth().height(56.dp),
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Text("End session", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ErrorBanner(reason: IntercomErrorReason, onFix: () -> Unit) {
+    Surface(
+        color = RideColors.Surface,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, RideColors.RedStop),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(reason.message, color = RideColors.RedStop, fontSize = 13.sp, modifier = Modifier.weight(1f))
+            TextButton(onClick = onFix) { Text(reason.fixLabel, color = RideColors.BlueAccent) }
+        }
+    }
+}
+
+@Composable
+private fun SetVisibilityPasswordDialog(onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
+    var pw1 by remember { mutableStateOf("") }
+    var pw2 by remember { mutableStateOf("") }
+    var err by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Set Visibility Password") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Enter a 4-12 character password twice.", fontSize = 13.sp)
+                OutlinedTextField(
+                    value = pw1,
+                    onValueChange = { pw1 = it.take(12) },
+                    label = { Text("Password") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = pw2,
+                    onValueChange = { pw2 = it.take(12) },
+                    label = { Text("Confirm password") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                )
+                err?.let { Text(it, color = RideColors.RedStop, fontSize = 12.sp) }
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                when {
+                    pw1.length !in 4..12 -> err = "Password must be 4-12 characters"
+                    pw1 != pw2 -> err = "Passwords do not match"
+                    else -> onConfirm(pw1)
+                }
+            }) { Text("Start") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun EnterPairPasswordDialog(
+    riderName: String,
+    feedback: String?,
+    verifying: Boolean,
+    onDismiss: () -> Unit,
+    onConnect: (String) -> Unit,
+) {
+    var pw by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Pair with $riderName") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = pw,
+                    onValueChange = { pw = it.take(12) },
+                    label = { Text("Password") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                )
+                feedback?.let { Text(it, color = RideColors.AmberWait, fontSize = 13.sp) }
+            }
+        },
+        confirmButton = {
+            Button(enabled = pw.length in 4..12 && !verifying, onClick = { onConnect(pw) }) {
+                Text(if (verifying) "Verifying..." else "Connect")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}

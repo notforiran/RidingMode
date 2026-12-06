@@ -8,6 +8,8 @@ activityCompose = "1.10.1"
 datastore = "1.1.7"
 vosk = "0.3.75"
 jna = "5.18.1"
+nearby = "19.5.1"
+concentus = "1.0.2"
 junit = "4.13.2"
 
 [libraries]
@@ -17,12 +19,13 @@ androidx-compose-bom = { module = "androidx.compose:compose-bom", version.ref = 
 androidx-compose-ui = { module = "androidx.compose.ui:ui" }
 androidx-compose-ui-graphics = { module = "androidx.compose.ui:ui-graphics" }
 androidx-compose-ui-tooling-preview = { module = "androidx.compose.ui:ui-tooling-preview" }
-androidx-compose-ui-tooling = { module = "androidx.compose.ui:ui-tooling" }
 androidx-compose-material3 = { module = "androidx.compose.material3:material3" }
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activityCompose" }
 androidx-datastore-preferences = { module = "androidx.datastore:datastore-preferences", version.ref = "datastore" }
 vosk-android = { module = "com.alphacephei:vosk-android", version.ref = "vosk" }
 jna = { module = "net.java.dev.jna:jna", version.ref = "jna" }
+play-services-nearby = { module = "com.google.android.gms:play-services-nearby", version.ref = "nearby" }
+concentus = { module = "io.github.jaredmdobson:concentus", version.ref = "concentus" }
 junit = { module = "junit:junit", version.ref = "junit" }
 
 [plugins]

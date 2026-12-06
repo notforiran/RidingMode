@@ -21,6 +21,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.ridemode.app.diagnostics.DiagCode
 import com.ridemode.app.diagnostics.DiagEvent
 import com.ridemode.app.diagnostics.Subsystem
+import com.ridemode.app.intercom.permissions.IntercomPermissions
+import com.ridemode.app.intercom.service.IntercomService
+import com.ridemode.app.intercom.ui.IntercomScreen
+import com.ridemode.app.intercom.ui.IntercomViewModel
 import com.ridemode.app.media.AndroidMediaControl
 import com.ridemode.app.permissions.PermissionChecker
 import com.ridemode.app.state.RideEvent
@@ -36,7 +40,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private enum class Screen { MAIN, ONBOARDING, SETTINGS, DIAGNOSTICS }
+private enum class Screen { MAIN, ONBOARDING, SETTINGS, DIAGNOSTICS, INTERCOM }
 
 class MainActivity : ComponentActivity() {
 
@@ -68,12 +72,23 @@ class MainActivity : ComponentActivity() {
                 var perms by remember {
                     mutableStateOf(PermissionChecker.check(this@MainActivity, graph.listenerComponent))
                 }
+                var intercomPerms by remember {
+                    mutableStateOf(IntercomPermissions.check(this@MainActivity))
+                }
+                val openIntercomFromNotif = intent?.getBooleanExtra(IntercomService.EXTRA_OPEN_INTERCOM, false) == true
                 var screen by remember(settings.onboardingCompleted) {
-                    mutableStateOf(if (settings.onboardingCompleted) Screen.MAIN else Screen.ONBOARDING)
+                    mutableStateOf(
+                        when {
+                            openIntercomFromNotif -> Screen.INTERCOM
+                            settings.onboardingCompleted -> Screen.MAIN
+                            else -> Screen.ONBOARDING
+                        },
+                    )
                 }
 
                 onPermissionResultCallback = {
                     perms = PermissionChecker.check(this@MainActivity, graph.listenerComponent)
+                    intercomPerms = IntercomPermissions.check(this@MainActivity)
                 }
 
                 // Refresh permissions whenever returning from Android system Settings.
@@ -81,6 +96,7 @@ class MainActivity : ComponentActivity() {
                     val observer = LifecycleEventObserver { _, event ->
                         if (event == Lifecycle.Event.ON_RESUME) {
                             perms = PermissionChecker.check(this@MainActivity, graph.listenerComponent)
+                            intercomPerms = IntercomPermissions.check(this@MainActivity)
                         }
                     }
                     this@MainActivity.lifecycle.addObserver(observer)
@@ -115,6 +131,10 @@ class MainActivity : ComponentActivity() {
                         onOpenSettings = { screen = Screen.SETTINGS },
                         onOpenDiagnostics = { screen = Screen.DIAGNOSTICS },
                         onOpenOnboarding = { screen = Screen.ONBOARDING },
+                        onOpenIntercom = {
+                            intercomPerms = IntercomPermissions.check(this@MainActivity)
+                            screen = Screen.INTERCOM
+                        },
                     )
 
                     Screen.ONBOARDING -> OnboardingScreen(
@@ -197,6 +217,27 @@ class MainActivity : ComponentActivity() {
                         },
                         onBack = { screen = Screen.MAIN },
                     )
+
+                    Screen.INTERCOM -> {
+                        val intercomVm = remember { IntercomViewModel(graph.intercomController) }
+                        IntercomScreen(
+                            viewModel = intercomVm,
+                            preconditions = intercomPerms,
+                            onBack = { screen = Screen.MAIN },
+                            onRequestPermissions = {
+                                val missing = intercomPerms.missingPermissions
+                                if (missing.isNotEmpty()) {
+                                    permissionLauncher.launch(missing.toTypedArray())
+                                }
+                            },
+                            onOpenLocationSettings = {
+                                startActivity(IntercomPermissions.locationSettingsIntent())
+                            },
+                            onOpenBluetoothSettings = {
+                                startActivity(IntercomPermissions.bluetoothSettingsIntent())
+                            },
+                        )
+                    }
                 }
             }
         }

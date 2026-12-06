@@ -14,6 +14,10 @@ import com.ridemode.app.diagnostics.DiagSink
 import com.ridemode.app.diagnostics.Outcome
 import com.ridemode.app.diagnostics.Subsystem
 import com.ridemode.app.diagnostics.TeeSink
+import com.ridemode.app.intercom.core.IntercomController
+import com.ridemode.app.intercom.diag.IntercomLog
+import com.ridemode.app.intercom.permissions.IntercomPermissions
+import com.ridemode.app.intercom.service.IntercomService
 import com.ridemode.app.media.AndroidMediaControl
 import com.ridemode.app.notifications.NotificationBridge
 import com.ridemode.app.notifications.RideNotificationListenerService
@@ -65,6 +69,7 @@ class AppGraph(
     val runMarker: ServiceRunMarker,
     val coordinator: RideCoordinator,
     val notificationBridge: NotificationBridge,
+    val intercomController: IntercomController,
 )
 
 class RideApp : Application() {
@@ -192,6 +197,14 @@ class RideApp : Application() {
             isRideActiveProvider = { controller.state.value.isRunning && controller.state.value !is RideState.Starting },
         )
 
+        val intercomLog = IntercomLog(sink)
+        val intercomController = IntercomController(
+            log = intercomLog,
+            scope = appScope,
+            preconditionsProvider = { IntercomPermissions.check(this) },
+            startForegroundService = { startForegroundService(IntercomService.startIntent(this)) },
+        )
+
         graph = AppGraph(
             diag = buffer,
             diagSink = sink,
@@ -205,6 +218,7 @@ class RideApp : Application() {
             runMarker = runMarker,
             coordinator = coordinator,
             notificationBridge = notificationBridge,
+            intercomController = intercomController,
         )
         // Pre-warm TTS, live audio-route monitor, and Vosk asset unpack (no mic/service active)
         btMonitor.observePassive()
