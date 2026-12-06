@@ -14,6 +14,8 @@ import com.ridemode.app.diagnostics.DiagSink
 import com.ridemode.app.diagnostics.Outcome
 import com.ridemode.app.diagnostics.Subsystem
 import com.ridemode.app.diagnostics.TeeSink
+import com.ridemode.app.intercom.audio.AudioRouteManager
+import com.ridemode.app.intercom.audio.LoopbackTester
 import com.ridemode.app.intercom.core.IntercomController
 import com.ridemode.app.intercom.diag.IntercomLog
 import com.ridemode.app.intercom.permissions.IntercomPermissions
@@ -198,11 +200,14 @@ class RideApp : Application() {
         )
 
         val intercomLog = IntercomLog(sink)
+        val intercomRouteManager = AudioRouteManager(this, intercomLog)
+        val loopbackTester = LoopbackTester(intercomRouteManager, intercomLog, appScope)
         val intercomController = IntercomController(
             log = intercomLog,
             scope = appScope,
             preconditionsProvider = { IntercomPermissions.check(this) },
             startForegroundService = { startForegroundService(IntercomService.startIntent(this)) },
+            loopbackTester = loopbackTester,
         )
 
         graph = AppGraph(

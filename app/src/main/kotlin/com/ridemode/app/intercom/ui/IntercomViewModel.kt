@@ -18,5 +18,6 @@ class IntercomViewModel(private val controller: IntercomController) {
     fun startSession() = controller.startSession()
     fun toggleMute() = controller.toggleMute()
     fun endSession() = controller.endSession()
+    fun toggleLoopbackDebug() = controller.toggleLoopbackDebug()
     fun clearError() = controller.clearError()
 }

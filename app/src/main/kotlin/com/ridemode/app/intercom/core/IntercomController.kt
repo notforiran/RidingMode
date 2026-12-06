@@ -2,6 +2,7 @@ package com.ridemode.app.intercom.core
 
 import com.ridemode.app.diagnostics.DiagCode
 import com.ridemode.app.diagnostics.Outcome
+import com.ridemode.app.intercom.audio.LoopbackTester
 import com.ridemode.app.intercom.diag.IntercomLog
 import com.ridemode.app.intercom.permissions.IntercomPreconditions
 import kotlinx.coroutines.CoroutineScope
@@ -22,6 +23,7 @@ class IntercomController(
     private val scope: CoroutineScope,
     private val preconditionsProvider: () -> IntercomPreconditions,
     private val startForegroundService: () -> Unit,
+    private val loopbackTester: LoopbackTester? = null,
 ) {
     private val _state = MutableStateFlow(IntercomState())
     val state: StateFlow<IntercomState> = _state.asStateFlow()
@@ -164,6 +166,28 @@ class IntercomController(
             )
         }
         log.event(DiagCode.INTERCOM_SESSION_STOP)
+    }
+
+    fun toggleLoopbackDebug() {
+        val tester = loopbackTester ?: return
+        if (_state.value.loopbackActive) {
+            tester.stop()
+            _state.update { it.copy(loopbackActive = false) }
+            return
+        }
+        val err = preconditionsProvider().firstBlockingError(requireEarbuds = true)
+        if (err != null) {
+            reportError(err)
+            return
+        }
+        _state.update { it.copy(loopbackActive = true, error = null) }
+        tester.start(
+            onStopped = { _state.update { it.copy(loopbackActive = false) } },
+            onRouteError = {
+                _state.update { it.copy(loopbackActive = false) }
+                reportError(IntercomErrorReason.AUDIO_ROUTE_FAILED)
+            },
+        )
     }
 
     fun clearError() {

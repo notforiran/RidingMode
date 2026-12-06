@@ -58,6 +58,7 @@ fun IntercomScreen(
     val st by viewModel.state.collectAsState()
     var showVisiblePasswordDialog by remember { mutableStateOf(false) }
     var selectedRiderForPair by remember { mutableStateOf<VisibleRider?>(null) }
+    var debugTaps by remember { mutableStateOf(0) }
 
     if (showVisiblePasswordDialog) {
         SetVisibilityPasswordDialog(
@@ -94,7 +95,13 @@ fun IntercomScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("Rider Intercom", fontSize = 23.sp, fontWeight = FontWeight.Bold, color = RideColors.TextPrimary)
+            Text(
+                text = "Rider Intercom",
+                fontSize = 23.sp,
+                fontWeight = FontWeight.Bold,
+                color = RideColors.TextPrimary,
+                modifier = Modifier.clickable { debugTaps++ },
+            )
             TextButton(onClick = onBack) { Text("Back", color = RideColors.BlueAccent, fontSize = 16.sp) }
         }
 
@@ -154,7 +161,7 @@ fun IntercomScreen(
                 onFindRiders = { viewModel.startFinding() },
                 onForget = { viewModel.forgetRider(it) },
                 onToggleSession = { enabled -> if (enabled) viewModel.startSession() else viewModel.endSession() },
-                onOpenLoopbackDebug = onOpenLoopbackDebug,
+                onOpenLoopbackDebug = if (debugTaps >= 5 || st.loopbackActive) onOpenLoopbackDebug else null,
             )
         }
     }
@@ -251,7 +258,10 @@ private fun IdleView(
             onClick = onOpenLoopbackDebug,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text("Audio Loopback Test (Debug)", color = RideColors.TextSecondary)
+            Text(
+                if (state.loopbackActive) "Stop Audio Loopback Test" else "Start Audio Loopback Test (200ms)",
+                color = if (state.loopbackActive) RideColors.RedStop else RideColors.TextSecondary,
+            )
         }
     }
 }

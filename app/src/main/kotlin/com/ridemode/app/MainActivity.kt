@@ -236,6 +236,9 @@ class MainActivity : ComponentActivity() {
                             onOpenBluetoothSettings = {
                                 startActivity(IntercomPermissions.bluetoothSettingsIntent())
                             },
+                            onOpenLoopbackDebug = {
+                                intercomVm.toggleLoopbackDebug()
+                            },
                         )
                     }
                 }
