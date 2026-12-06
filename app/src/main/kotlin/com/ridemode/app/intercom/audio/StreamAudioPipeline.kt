@@ -16,7 +16,7 @@ class StreamAudioPipeline(
     private val log: IntercomLog,
 ) {
     private val codec = ConcentusOpusCodec()
-    private val jitterBuffer = JitterBuffer(targetFrames = 3, maxFrames = 6)
+    private val jitterBuffer = JitterBuffer(targetDepth = 3, maxDepth = 10)
     private val captureEngine = CaptureEngine(log)
     private val playoutEngine = PlayoutEngine(codec, jitterBuffer)
 
@@ -77,7 +77,7 @@ class StreamAudioPipeline(
         onStreamError: () -> Unit,
     ) {
         stopRxOnly()
-        jitterBuffer.clear()
+        jitterBuffer.reset()
         rxStream = input
         rxRunning.set(true)
         rxThread = Thread({
@@ -115,7 +115,7 @@ class StreamAudioPipeline(
         pausedForCall = true
         captureEngine.stop()
         playoutEngine.stop()
-        jitterBuffer.clear()
+        jitterBuffer.reset()
         if (routeAcquired) {
             routeManager.releaseRoute()
             routeAcquired = false
@@ -129,7 +129,7 @@ class StreamAudioPipeline(
         }
         routeAcquired = true
         codec.reset()
-        jitterBuffer.clear()
+        jitterBuffer.reset()
         playoutEngine.start()
         val hasTx = synchronized(streamLock) { pipedOut != null }
         if (hasTx) {
@@ -156,7 +156,7 @@ class StreamAudioPipeline(
     fun stopStreamsKeepPlayout() {
         stopTxOnly()
         stopRxOnly()
-        jitterBuffer.clear()
+        jitterBuffer.reset()
         codec.reset()
     }
 
@@ -166,7 +166,7 @@ class StreamAudioPipeline(
         stopTxOnly()
         stopRxOnly()
         playoutEngine.stop()
-        jitterBuffer.clear()
+        jitterBuffer.reset()
         codec.reset()
         if (routeAcquired) {
             routeManager.releaseRoute()
