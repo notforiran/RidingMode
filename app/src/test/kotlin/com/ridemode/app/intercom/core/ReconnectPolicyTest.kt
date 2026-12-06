@@ -112,6 +112,12 @@ class ReconnectPolicyTest {
             initCtrl.onServiceForegroundReady()
             respCtrl.onServiceForegroundReady()
 
+            val searchDeadline = System.currentTimeMillis() + 1_500L
+            while (System.currentTimeMillis() < searchDeadline &&
+                (!initTransport.discovering || !respTransport.advertising || respTransport.lastAdvInfo == null)
+            ) {
+                Thread.sleep(20L)
+            }
             assertTrue(initTransport.discovering)
             assertTrue(respTransport.advertising)
 
@@ -176,10 +182,10 @@ class ReconnectPolicyTest {
     }
 
     private class FakeTransport : IntercomTransport {
-        var advertising = false
-        var discovering = false
-        var lastAdvInfo: ByteArray? = null
-        var lastRequestInfo: ByteArray? = null
+        @Volatile var advertising = false
+        @Volatile var discovering = false
+        @Volatile var lastAdvInfo: ByteArray? = null
+        @Volatile var lastRequestInfo: ByteArray? = null
         val acceptedEndpoints = mutableListOf<String>()
         val rejectedEndpoints = mutableListOf<String>()
         val requestedEndpoints = mutableListOf<String>()
