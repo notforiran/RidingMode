@@ -1,15 +1,20 @@
 package com.ridemode.app.intercom.audio
 
 import android.Manifest
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import com.ridemode.app.diagnostics.DiagCode
 import com.ridemode.app.diagnostics.Outcome
@@ -20,13 +25,15 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Manages Bluetooth SCO/BLE headset communication routing (§8.1).
+ * Supports Android 12+ (API 31+) `setCommunicationDevice` and Android 10-11 (API 29-30) `startBluetoothSco`.
  * Strict: requires Bluetooth earbuds; never falls back to phone mic or phone speaker.
  */
 class AudioRouteManager(
     private val context: Context,
     private val log: IntercomLog,
 ) {
-    private val audioManager = context.getSystemService(AudioManager::class.java)
+    private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(AudioManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val listenerExecutor = Executors.newSingleThreadExecutor()
 
@@ -35,13 +42,24 @@ class AudioRouteManager(
     private var activeHeadset: AudioDeviceInfo? = null
 
     fun hasBluetoothConnect(): Boolean =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
-            PackageManager.PERMISSION_GRANTED
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(appContext, Manifest.permission.BLUETOOTH_CONNECT) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(appContext, Manifest.permission.BLUETOOTH) ==
+                PackageManager.PERMISSION_GRANTED
+        }
 
     fun findConnectedHeadset(): AudioDeviceInfo? {
         if (!hasBluetoothConnect()) return null
-        return audioManager.availableCommunicationDevices.firstOrNull {
-            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audioManager.availableCommunicationDevices.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            }
+        } else {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+            }
         }
     }
 
@@ -72,7 +90,7 @@ class AudioRouteManager(
 
     /**
      * Requests voice-communication audio focus, sets MODE_IN_COMMUNICATION, sets Bluetooth
-     * communication device, and waits up to 4 s (one retry) for confirmation.
+     * communication device (API 31+) or SCO (API 29-30), and waits up to 4 s (one retry) for confirmation.
      */
     fun acquireRoute(): Boolean {
         val headset = findConnectedHeadset() ?: run {
@@ -96,11 +114,17 @@ class AudioRouteManager(
 
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
 
-        var ok = trySetCommunicationDevice(headset)
-        if (!ok) {
-            val retryDevice = findConnectedHeadset()
-            if (retryDevice != null) ok = trySetCommunicationDevice(retryDevice)
+        val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            var res = trySetCommunicationDeviceApi31(headset)
+            if (!res) {
+                val retryDevice = findConnectedHeadset()
+                if (retryDevice != null) res = trySetCommunicationDeviceApi31(retryDevice)
+            }
+            res
+        } else {
+            tryAcquireLegacySco() || tryAcquireLegacySco()
         }
+
         if (ok) {
             activeHeadset = headset
             log.event(DiagCode.INTERCOM_ROUTE_READY)
@@ -112,7 +136,8 @@ class AudioRouteManager(
         return false
     }
 
-    private fun trySetCommunicationDevice(device: AudioDeviceInfo): Boolean {
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun trySetCommunicationDeviceApi31(device: AudioDeviceInfo): Boolean {
         if (audioManager.communicationDevice?.id == device.id) return true
         val latch = CountDownLatch(1)
         val listener = AudioManager.OnCommunicationDeviceChangedListener { dev ->
@@ -136,9 +161,50 @@ class AudioRouteManager(
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun tryAcquireLegacySco(): Boolean {
+        if (audioManager.isBluetoothScoOn) return true
+        val latch = CountDownLatch(1)
+        var connected = false
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                val state = intent?.getIntExtra(
+                    AudioManager.EXTRA_SCO_AUDIO_STATE,
+                    AudioManager.SCO_AUDIO_STATE_DISCONNECTED,
+                ) ?: return
+                if (state == AudioManager.SCO_AUDIO_STATE_CONNECTED) {
+                    connected = true
+                    latch.countDown()
+                }
+            }
+        }
+        return try {
+            appContext.registerReceiver(receiver, IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED))
+            audioManager.startBluetoothSco()
+            audioManager.isBluetoothScoOn = true
+            latch.await(4_000L, TimeUnit.MILLISECONDS)
+            connected || audioManager.isBluetoothScoOn
+        } catch (_: Exception) {
+            false
+        } finally {
+            try {
+                appContext.unregisterReceiver(receiver)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
     fun releaseRoute() {
         try {
-            audioManager.clearCommunicationDevice()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                audioManager.clearCommunicationDevice()
+            } else {
+                if (audioManager.isBluetoothScoOn) {
+                    audioManager.isBluetoothScoOn = false
+                }
+                audioManager.stopBluetoothSco()
+            }
         } catch (_: Exception) {
         }
         try {

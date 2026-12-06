@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.content.ContextCompat
@@ -29,21 +30,29 @@ data class PermissionStatus(
     val missingEssentialList: List<String>
         get() = buildList {
             if (!recordAudio) add(Manifest.permission.RECORD_AUDIO)
-            if (!bluetoothConnect) add(Manifest.permission.BLUETOOTH_CONNECT)
-            if (!postNotifications) add(Manifest.permission.POST_NOTIFICATIONS)
+            if (!bluetoothConnect && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            if (!postNotifications && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
         }
 
     val allRuntimePermissionsToRequest: List<String>
-        get() = listOf(
-            Manifest.permission.RECORD_AUDIO,
-            Manifest.permission.BLUETOOTH_CONNECT,
-            Manifest.permission.POST_NOTIFICATIONS,
-            Manifest.permission.READ_CONTACTS,
-            Manifest.permission.CALL_PHONE,
-            Manifest.permission.ANSWER_PHONE_CALLS,
-            Manifest.permission.READ_PHONE_STATE,
-            Manifest.permission.READ_CALL_LOG,
-        )
+        get() = buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            add(Manifest.permission.READ_CONTACTS)
+            add(Manifest.permission.CALL_PHONE)
+            add(Manifest.permission.ANSWER_PHONE_CALLS)
+            add(Manifest.permission.READ_PHONE_STATE)
+            add(Manifest.permission.READ_CALL_LOG)
+        }
 }
 
 object PermissionChecker {
@@ -64,8 +73,16 @@ object PermissionChecker {
 
         return PermissionStatus(
             recordAudio = granted(Manifest.permission.RECORD_AUDIO),
-            bluetoothConnect = granted(Manifest.permission.BLUETOOTH_CONNECT),
-            postNotifications = granted(Manifest.permission.POST_NOTIFICATIONS),
+            bluetoothConnect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                granted(Manifest.permission.BLUETOOTH_CONNECT)
+            } else {
+                true
+            },
+            postNotifications = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                granted(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                true
+            },
             readContacts = granted(Manifest.permission.READ_CONTACTS),
             callPhone = granted(Manifest.permission.CALL_PHONE),
             answerPhoneCalls = granted(Manifest.permission.ANSWER_PHONE_CALLS),

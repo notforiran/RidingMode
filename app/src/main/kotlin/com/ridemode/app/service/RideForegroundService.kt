@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.IBinder
 import com.ridemode.app.MainActivity
 import com.ridemode.app.RideApp
@@ -65,11 +66,15 @@ class RideForegroundService : Service() {
             sessionStarted = true
             ensureChannel()
             val notif = buildNotification(graph.controller.state.value)
-            startForeground(
-                NOTIFICATION_ID,
-                notif,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
-            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notif,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notif)
+            }
             graph.runMarker.markRunning()
             graph.coordinator.startSession()
         }

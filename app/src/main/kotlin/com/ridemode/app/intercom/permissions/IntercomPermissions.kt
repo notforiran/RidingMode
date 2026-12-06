@@ -50,9 +50,11 @@ object IntercomPermissions {
     fun check(context: Context): IntercomPreconditions {
         val items = buildList {
             add(item(context, Manifest.permission.RECORD_AUDIO, "Microphone", "Capture your voice for Intercom"))
-            add(item(context, Manifest.permission.BLUETOOTH_CONNECT, "Bluetooth Connect", "Use Bluetooth earbuds mic & speaker"))
-            add(item(context, Manifest.permission.BLUETOOTH_SCAN, "Bluetooth Scan", "Discover nearby rider phones"))
-            add(item(context, Manifest.permission.BLUETOOTH_ADVERTISE, "Bluetooth Advertise", "Let a paired rider discover you"))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(item(context, Manifest.permission.BLUETOOTH_CONNECT, "Bluetooth Connect", "Use Bluetooth earbuds mic & speaker"))
+                add(item(context, Manifest.permission.BLUETOOTH_SCAN, "Bluetooth Scan", "Discover nearby rider phones"))
+                add(item(context, Manifest.permission.BLUETOOTH_ADVERTISE, "Bluetooth Advertise", "Let a paired rider discover you"))
+            }
             add(item(context, Manifest.permission.ACCESS_FINE_LOCATION, "Fine Location", "Required by Nearby Connections for offline discovery"))
             add(item(context, Manifest.permission.ACCESS_COARSE_LOCATION, "Coarse Location", "Required by Nearby Connections for peer discovery"))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -75,9 +77,15 @@ object IntercomPermissions {
 
         val am = context.getSystemService(AudioManager::class.java)
         val earbudsOn = try {
-            am?.availableCommunicationDevices?.any {
-                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
-            } == true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am?.availableCommunicationDevices?.any {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                } == true
+            } else {
+                am?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.any {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                } == true
+            }
         } catch (_: Exception) {
             false
         }
