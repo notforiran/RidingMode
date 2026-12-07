@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -18,6 +19,7 @@ class SettingsRepository(private val context: Context) {
 
     private object Keys {
         val INPUT_SOURCE = stringPreferencesKey("input_source")
+        val INPUT_SOURCE_SCHEMA = intPreferencesKey("input_source_schema")
         val DEFAULT_SIM = stringPreferencesKey("default_sim")
         val DEFAULT_PLAYER = stringPreferencesKey("default_player_pkg")
         val NOTIF_APPS = stringSetPreferencesKey("notif_apps")
@@ -28,9 +30,15 @@ class SettingsRepository(private val context: Context) {
     }
 
     val settings: Flow<RideSettings> = context.rideSettingsDataStore.data.map { prefs ->
+        val rawSource = prefs[Keys.INPUT_SOURCE]?.let { runCatching { InputSource.valueOf(it) }.getOrNull() }
+        val schema = prefs[Keys.INPUT_SOURCE_SCHEMA] ?: 1
+        val resolvedSource = when {
+            rawSource == null -> InputSource.AUTO
+            schema < 2 && rawSource == InputSource.PHONE_MIC -> InputSource.AUTO
+            else -> rawSource
+        }
         RideSettings(
-            inputSource = prefs[Keys.INPUT_SOURCE]?.let { runCatching { InputSource.valueOf(it) }.getOrNull() }
-                ?: InputSource.PHONE_MIC,
+            inputSource = resolvedSource,
             defaultSimMode = prefs[Keys.DEFAULT_SIM]?.let { runCatching { DefaultSimMode.valueOf(it) }.getOrNull() }
                 ?: DefaultSimMode.ASK,
             defaultPlayerPackage = prefs[Keys.DEFAULT_PLAYER]?.takeIf { it.isNotBlank() },
@@ -44,7 +52,10 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setInputSource(source: InputSource) {
-        context.rideSettingsDataStore.edit { it[Keys.INPUT_SOURCE] = source.name }
+        context.rideSettingsDataStore.edit {
+            it[Keys.INPUT_SOURCE] = source.name
+            it[Keys.INPUT_SOURCE_SCHEMA] = 2
+        }
     }
 
     suspend fun setDefaultSimMode(mode: DefaultSimMode) {

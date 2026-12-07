@@ -37,11 +37,15 @@ object CommandParser {
         val cleaned = partialText.replace("[unk]", " ").trim()
         val norm = GrammarBuilder.normalizeTokens(cleaned)
         if (norm.isEmpty() || norm == "ride") return null
-        val body = when {
-            norm.startsWith("ride ") -> norm.removePrefix("ride ").trim()
-            allowWithoutWake -> norm
-            else -> return null
+        var body = norm
+        if (body.startsWith("ride ")) {
+            while (body.startsWith("ride ")) {
+                body = body.removePrefix("ride ").trim()
+            }
+        } else if (!allowWithoutWake) {
+            return null
         }
+        if (body.isEmpty()) return null
         return when (body) {
             "off", "power off" -> VoiceCommand.StopRide
             "cancel" -> VoiceCommand.Cancel
@@ -82,10 +86,14 @@ object CommandParser {
             return ParseResult.Rejected(RejectReason.LOW_CONFIDENCE)
         }
         if (norm == "ride") return ParseResult.WakeOnly
-        val body = when {
-            norm.startsWith("ride ") -> norm.removePrefix("ride ").trim()
-            allowWithoutWake -> norm
-            else -> return ParseResult.Rejected(RejectReason.MISSING_WAKE_WORD)
+        var body = norm
+        if (body.startsWith("ride ")) {
+            while (body.startsWith("ride ")) {
+                body = body.removePrefix("ride ").trim()
+            }
+            if (body.isEmpty()) return ParseResult.WakeOnly
+        } else if (!allowWithoutWake) {
+            return ParseResult.Rejected(RejectReason.MISSING_WAKE_WORD)
         }
         val cmd: VoiceCommand? = when (body) {
             "stop", "off", "power off" -> VoiceCommand.StopRide

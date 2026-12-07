@@ -136,4 +136,19 @@ class CommandParserTest {
         val withEnd = GrammarBuilder.listeningPhrases(emptyList(), includeEndCall = true)
         assertTrue(withEnd.contains("ride end call"))
     }
+
+    @Test
+    fun `repeated wake prefix still matches command`() {
+        val full = CommandParser.parseListening(SpeechHypothesis("ride ride next", 0.85f, 0.9f), includeEndCall = false)
+        assertEquals(ParseResult.Matched(VoiceCommand.Next), full)
+        val partial = CommandParser.parseEarlyPartial("ride ride next", includeEndCall = false, knownContactTokens = emptySet())
+        assertEquals(VoiceCommand.Next, partial)
+    }
+
+    @Test
+    fun `auto input source prioritizes bluetooth when connected`() {
+        assertTrue(com.ridemode.app.settings.InputSource.AUTO.shouldUseEarbudMic(earbudsConnected = true))
+        assertFalse(com.ridemode.app.settings.InputSource.AUTO.shouldUseEarbudMic(earbudsConnected = false))
+        assertFalse(com.ridemode.app.settings.InputSource.PHONE_MIC.shouldUseEarbudMic(earbudsConnected = true))
+    }
 }

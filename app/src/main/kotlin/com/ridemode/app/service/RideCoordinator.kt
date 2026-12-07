@@ -45,6 +45,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -81,22 +84,61 @@ class RideCoordinator(
     private var pendingOp: PendingOp? = null
     private var windowTimeoutJob: Job? = null
     private var incomingDelayJob: Job? = null
+    private var callResumeJob: Job? = null
+    private var btRouteSettleJob: Job? = null
+    private var settingsObserveJob: Job? = null
+    private var lastAppliedEarbudMic: Boolean? = null
     private var incomingAnnounced = false
     private var contactsCache: List<ContactEntry> = emptyList()
     private var activeListening = false
     @Volatile private var shuttingDown = false
 
+    private fun shouldUseEarbudMic(): Boolean =
+        settingsFlow.value.inputSource.shouldUseEarbudMic(btMonitor.isBluetoothHeadsetConnected())
+
+    private fun refreshMicRouting(forceRestartListening: Boolean) {
+        if (shuttingDown) return
+        val wantEarbud = shouldUseEarbudMic()
+        val usingEarbud = btMonitor.applyInputRouting(wantEarbud)
+        val changed = lastAppliedEarbudMic != usingEarbud
+        lastAppliedEarbudMic = usingEarbud
+
+        if (wantEarbud && !usingEarbud) {
+            // A2DP may appear ~200-400ms before HFP/SCO registers; retry once cleanly.
+            btRouteSettleJob?.cancel()
+            btRouteSettleJob = scope.launch {
+                delay(400L)
+                if (!shuttingDown && controller.state.value is RideState.Listening) {
+                    val retryWant = shouldUseEarbudMic()
+                    val retryUsing = btMonitor.applyInputRouting(retryWant)
+                    if (retryUsing != lastAppliedEarbudMic) {
+                        lastAppliedEarbudMic = retryUsing
+                        delay(200L)
+                        if (!shuttingDown && controller.state.value is RideState.Listening) {
+                            wakeGate.startListening()
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        if ((forceRestartListening || changed) && controller.state.value is RideState.Listening) {
+            btRouteSettleJob?.cancel()
+            btRouteSettleJob = scope.launch {
+                if (usingEarbud) delay(250L)
+                if (!shuttingDown && controller.state.value is RideState.Listening) {
+                    wakeGate.startListening()
+                }
+            }
+        }
+    }
+
     fun startSession() {
         shuttingDown = false
-        val settings = settingsFlow.value
-        val earbudsPresent = btMonitor.start { connected ->
-            val useEarbudMic = connected && settingsFlow.value.inputSource == InputSource.EARBUD_MIC
-            btMonitor.applyInputRouting(useEarbudMic)
-            if (controller.state.value is RideState.Listening &&
-                !shuttingDown &&
-                settingsFlow.value.inputSource == InputSource.EARBUD_MIC
-            ) {
-                wakeGate.startListening()
+        btMonitor.start {
+            if (!shuttingDown && controller.state.value !is RideState.InCall) {
+                refreshMicRouting(forceRestartListening = false)
             }
         }
 
@@ -105,7 +147,17 @@ class RideCoordinator(
         speaker.setEarbudsConnected(true)
         speaker.setMutedForCall(false)
 
-        btMonitor.applyInputRouting(earbudsPresent && settings.inputSource == InputSource.EARBUD_MIC)
+        val initialUseEarbud = shouldUseEarbudMic()
+        lastAppliedEarbudMic = btMonitor.applyInputRouting(initialUseEarbud)
+
+        settingsObserveJob?.cancel()
+        settingsObserveJob = scope.launch {
+            settingsFlow.map { it.inputSource }.distinctUntilChanged().drop(1).collect {
+                if (!shuttingDown && controller.state.value !is RideState.InCall) {
+                    refreshMicRouting(forceRestartListening = true)
+                }
+            }
+        }
 
         // Start the motorcycle rev IMMEDIATELY at ENGINE START while loading contacts & Vosk in parallel!
         wakeGate.setTtsSpeaking(true)
@@ -119,6 +171,7 @@ class RideCoordinator(
 
         // Build closed grammar off main thread
         scope.launch(Dispatchers.IO) {
+            val settings = settingsFlow.value
             contactsCache = contactIndex.loadContacts()
             val latinNames = contactsCache
                 .filter { TextFormatters.isMostlyLatin(it.displayName) }
@@ -132,6 +185,7 @@ class RideCoordinator(
                 GrammarBuilder.listeningPhrases(allTargets, includeEndCall = allowEndCall),
             )
             if (shuttingDown || controller.state.value !is RideState.Starting) return@launch
+            lastAppliedEarbudMic = btMonitor.applyInputRouting(shouldUseEarbudMic())
             wakeGate.startListening()
             activeListening = true
             controller.dispatch(RideEvent.Started(earbudsPresent = true))
@@ -147,6 +201,13 @@ class RideCoordinator(
         windowTimeoutJob = null
         incomingDelayJob?.cancel()
         incomingDelayJob = null
+        callResumeJob?.cancel()
+        callResumeJob = null
+        btRouteSettleJob?.cancel()
+        btRouteSettleJob = null
+        settingsObserveJob?.cancel()
+        settingsObserveJob = null
+        lastAppliedEarbudMic = null
         incomingAnnounced = false
         pendingOp = null
         activeListening = false
@@ -424,6 +485,10 @@ class RideCoordinator(
             CallSignal.Offhook -> {
                 incomingDelayJob?.cancel()
                 incomingDelayJob = null
+                callResumeJob?.cancel()
+                callResumeJob = null
+                btRouteSettleJob?.cancel()
+                btRouteSettleJob = null
                 incomingAnnounced = false
                 cancelPendingWindow(closeState = false)
                 speaker.setMutedForCall(true)
@@ -435,20 +500,26 @@ class RideCoordinator(
             CallSignal.Idle -> {
                 incomingDelayJob?.cancel()
                 incomingDelayJob = null
+                callResumeJob?.cancel()
+                btRouteSettleJob?.cancel()
                 incomingAnnounced = false
                 cancelPendingWindow(closeState = false)
                 speaker.setMutedForCall(false)
                 controller.dispatch(RideEvent.CallEnded)
-                if (controller.state.value is RideState.Listening) {
-                    scope.launch {
-                        // Give Telecom / Bluetooth ~600ms to release call audio before re-opening mic.
-                        delay(600L)
+                if (controller.state.value is RideState.Listening && !shuttingDown) {
+                    callResumeJob = scope.launch {
+                        // Give Telecom / Bluetooth ~1.1s to release call audio before re-opening mic.
+                        delay(1_100L)
                         if (controller.state.value is RideState.Listening && !shuttingDown) {
-                            val earbuds = btMonitor.isEarbudsConnected()
-                            btMonitor.applyInputRouting(earbuds && settingsFlow.value.inputSource == InputSource.EARBUD_MIC)
-                            restoreListeningGrammar()
-                            wakeGate.startListening()
-                            drainHeldNotifications()
+                            val usingEarbud = btMonitor.applyInputRouting(shouldUseEarbudMic())
+                            lastAppliedEarbudMic = usingEarbud
+                            if (usingEarbud) delay(250L)
+                            if (controller.state.value is RideState.Listening && !shuttingDown) {
+                                speechEngine.reset()
+                                restoreListeningGrammar()
+                                wakeGate.startListening()
+                                drainHeldNotifications()
+                            }
                         }
                     }
                 }

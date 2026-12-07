@@ -33,6 +33,7 @@ class BluetoothAudioMonitor(
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var registered = false
+    private var prevBtCommAvailable = false
     private var onPresenceChanged: ((Boolean) -> Unit)? = null
 
     private val _route = MutableStateFlow(AudioRouteState())
@@ -74,14 +75,30 @@ class BluetoothAudioMonitor(
         return outputs.any { isExternalHeadsetOutput(it.type) }
     }
 
-    /** Uses Bluetooth earbud mic only when explicitly enabled AND connected; otherwise phone mic. */
+    fun isBluetoothHeadsetConnected(): Boolean {
+        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        return outputs.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || isBluetoothCommDevice(it.type) } ||
+            hasBluetoothCommDevice()
+    }
+
+    private fun hasBluetoothCommDevice(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audioManager.availableCommunicationDevices.any { isBluetoothCommDevice(it.type) }
+        } else {
+            audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS).any { isBluetoothCommDevice(it.type) }
+        }
+
+    /** Uses Bluetooth earbud mic only when explicitly enabled AND connected; otherwise phone mic. Returns true if using earbud mic. */
     @Suppress("DEPRECATION")
-    fun applyInputRouting(useEarbudMic: Boolean) {
-        if (!useEarbudMic || !isEarbudsConnected()) {
+    fun applyInputRouting(useEarbudMic: Boolean): Boolean {
+        if (!useEarbudMic || !isBluetoothHeadsetConnected()) {
+            val changed = _route.value.inputLabel != "Phone mic"
             clearEarbudMicRouting()
             _route.value = _route.value.copy(inputLabel = "Phone mic")
-            diag.record(DiagEvent(now(), Subsystem.AUDIO, DiagCode.INPUT_PHONE_MIC))
-            return
+            if (changed) {
+                diag.record(DiagEvent(now(), Subsystem.AUDIO, DiagCode.INPUT_PHONE_MIC))
+            }
+            return false
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val scoOrBle = audioManager.availableCommunicationDevices.firstOrNull {
@@ -93,24 +110,31 @@ class BluetoothAudioMonitor(
                     audioManager.setCommunicationDevice(scoOrBle)
                 } catch (_: Exception) {
                 }
+                val changed = _route.value.inputLabel != "Headset mic"
                 _route.value = _route.value.copy(inputLabel = "Headset mic")
-                diag.record(DiagEvent(now(), Subsystem.AUDIO, DiagCode.INPUT_EARBUD_MIC))
-                return
+                if (changed) {
+                    diag.record(DiagEvent(now(), Subsystem.AUDIO, DiagCode.INPUT_EARBUD_MIC))
+                }
+                return true
             }
         } else if (findBluetoothInputDevice() != null || audioManager.isBluetoothScoAvailableOffCall) {
             try {
                 audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
                 audioManager.startBluetoothSco()
                 audioManager.isBluetoothScoOn = true
+                val changed = _route.value.inputLabel != "Headset mic"
                 _route.value = _route.value.copy(inputLabel = "Headset mic")
-                diag.record(DiagEvent(now(), Subsystem.AUDIO, DiagCode.INPUT_EARBUD_MIC))
-                return
+                if (changed) {
+                    diag.record(DiagEvent(now(), Subsystem.AUDIO, DiagCode.INPUT_EARBUD_MIC))
+                }
+                return true
             } catch (_: Exception) {
             }
         }
         clearEarbudMicRouting()
         _route.value = _route.value.copy(inputLabel = "Phone mic")
         diag.record(DiagEvent(now(), Subsystem.AUDIO, DiagCode.INPUT_PHONE_MIC))
+        return false
     }
 
     fun findBluetoothInputDevice(): AudioDeviceInfo? {
@@ -138,9 +162,12 @@ class BluetoothAudioMonitor(
 
     private fun refresh(notify: Boolean): Boolean {
         val prev = _route.value.earbudsConnected
+        val prevComm = prevBtCommAvailable
         val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
         val extOut = outputs.firstOrNull { isExternalHeadsetOutput(it.type) }
         val connected = extOut != null
+        val commAvail = hasBluetoothCommDevice()
+        prevBtCommAvailable = commAvail
         val deviceName = extOut?.productName?.toString()?.trim()?.takeIf { it.isNotEmpty() }
         val outLabel = when {
             extOut == null -> "Phone speaker"
@@ -165,6 +192,8 @@ class BluetoothAudioMonitor(
                     if (connected) DiagCode.BT_CONNECTED else DiagCode.BT_DISCONNECTED,
                 ),
             )
+        }
+        if (notify && (connected != prev || commAvail != prevComm)) {
             onPresenceChanged?.invoke(connected)
         }
         return connected

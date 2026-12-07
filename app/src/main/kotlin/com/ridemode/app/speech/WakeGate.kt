@@ -57,6 +57,7 @@ class WakeGate(
     private val scope: CoroutineScope,
     private val onEvent: (WakeGateEvent) -> Unit,
     private val preferredInputProvider: () -> AudioDeviceInfo? = { null },
+    private val preferVoiceCommSourceProvider: () -> Boolean = { false },
     private val onCaptureClosed: () -> Unit = {},
     private val now: () -> Long = System::currentTimeMillis,
 ) {
@@ -128,6 +129,15 @@ class WakeGate(
         val myEpoch = epoch.incrementAndGet()
         val prevJob = captureJob
         dupGuard.reset()
+        awakeUntilMs = 0L
+        ttsMuteUntilMs = 0L
+        cooldownUntilMs = 0L
+        hearingStartedAtMs = 0L
+        earconPlayedForUtterance = false
+        lastPartialCmdId = null
+        partialStableHits = 0
+        vad.reset()
+        highPass.reset()
         captureJob = scope.launch(Dispatchers.IO) {
             // Wait for any previous AudioRecord session to fully stop & release before opening a new one.
             prevJob?.cancelAndJoin()
@@ -139,6 +149,7 @@ class WakeGate(
                 }
                 return@launch
             }
+            engine.reset()
             runCaptureLoopWithRetry(myEpoch)
         }
     }
@@ -190,7 +201,7 @@ class WakeGate(
         if (minBuf <= 0) return false
         val bufferSize = maxOf(minBuf * 2, 6400)
         val btInput = preferredInputProvider()
-        val audioSource = if (btInput != null) {
+        val audioSource = if (btInput != null || preferVoiceCommSourceProvider()) {
             MediaRecorder.AudioSource.VOICE_COMMUNICATION
         } else {
             MediaRecorder.AudioSource.VOICE_RECOGNITION
@@ -220,6 +231,7 @@ class WakeGate(
         } else null
 
         val frame = ShortArray(1600) // 100 ms chunks at 16 kHz
+        var consecutiveZeroFrames = 0
         return try {
             record.startRecording()
             _phase.value = SpeechCyclePhase.ARMED
@@ -228,8 +240,19 @@ class WakeGate(
                 if (read < 0) return false
                 if (read == 0) continue
 
+                val rawPeak = vad.peakAmplitude(frame, read)
+                if (rawPeak == 0) {
+                    consecutiveZeroFrames++
+                    if (consecutiveZeroFrames >= 15) {
+                        // Post-call HAL deadlock: reopen AudioRecord cleanly.
+                        return false
+                    }
+                } else {
+                    consecutiveZeroFrames = 0
+                }
+
                 if (samplePeakTap) {
-                    onEvent(WakeGateEvent.MicSampleAmplitude(vad.peakAmplitude(frame, read)))
+                    onEvent(WakeGateEvent.MicSampleAmplitude(rawPeak))
                 }
 
                 // Strip low-frequency wind/engine rumble before VAD and Vosk.
@@ -263,7 +286,7 @@ class WakeGate(
 
                 if (hearingStartedAtMs == 0L) {
                     hearingStartedAtMs = currentMs
-                } else if (awakeUntilMs == 0L && activeWindow == null && (currentMs - hearingStartedAtMs) > MAX_STALE_HEARING_MS) {
+                } else if (activeWindow == null && (currentMs - hearingStartedAtMs) > MAX_STALE_HEARING_MS) {
                     // Prevent continuous road/music noise from jamming Vosk's partial buffer.
                     hearingStartedAtMs = currentMs
                     earconPlayedForUtterance = false
@@ -372,7 +395,6 @@ class WakeGate(
         if (partial == "ride" || partial.startsWith("ride ")) {
             earconPlayedForUtterance = true
             awakeUntilMs = now() + AWAKE_WINDOW_MS
-            cooldownUntilMs = now() + 180L
             _wakeCount.value = _wakeCount.value + 1
             diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_WAKE_DETECTED))
             earcon.playWakeChime()
