@@ -146,18 +146,23 @@ class CommandParserTest {
     }
 
     @Test
-    fun `auto input source keeps stereo when idle and promotes bluetooth only on wake window`() {
+    fun `auto input source uses bt mic when idle or paused and phone mic for stereo music until wake`() {
         val auto = com.ridemode.app.settings.InputSource.AUTO
-        assertFalse(auto.shouldUseContinuousEarbudMic(earbudsConnected = true))
-        assertFalse(auto.shouldUseOnDemandEarbudMic(earbudsConnected = true, windowOrWakeActive = false))
-        assertTrue(auto.shouldUseOnDemandEarbudMic(earbudsConnected = true, windowOrWakeActive = true))
-        assertFalse(auto.shouldUseOnDemandEarbudMic(earbudsConnected = false, windowOrWakeActive = true))
+        // Music not playing -> BT mic always on when connected
+        assertTrue(auto.shouldUseEarbudMic(earbudsConnected = true, musicPlaying = false, windowOrWakeActive = false))
+        assertTrue(auto.shouldUseEarbudMic(earbudsConnected = true, musicPlaying = false, windowOrWakeActive = true))
+        // Music playing -> Phone mic for Stereo until Ride / response window wakes BT mic
+        assertFalse(auto.shouldUseEarbudMic(earbudsConnected = true, musicPlaying = true, windowOrWakeActive = false))
+        assertTrue(auto.shouldUseEarbudMic(earbudsConnected = true, musicPlaying = true, windowOrWakeActive = true))
+        // Earbuds disconnected -> never BT mic
+        assertFalse(auto.shouldUseEarbudMic(earbudsConnected = false, musicPlaying = false, windowOrWakeActive = true))
 
         val alwaysBt = com.ridemode.app.settings.InputSource.EARBUD_MIC
-        assertTrue(alwaysBt.shouldUseContinuousEarbudMic(earbudsConnected = true))
+        assertTrue(alwaysBt.shouldUseEarbudMic(earbudsConnected = true, musicPlaying = true, windowOrWakeActive = false))
+        assertFalse(alwaysBt.shouldUseEarbudMic(earbudsConnected = false, musicPlaying = false, windowOrWakeActive = true))
 
         val phoneOnly = com.ridemode.app.settings.InputSource.PHONE_MIC
-        assertFalse(phoneOnly.shouldUseContinuousEarbudMic(earbudsConnected = true))
-        assertFalse(phoneOnly.shouldUseOnDemandEarbudMic(earbudsConnected = true, windowOrWakeActive = true))
+        assertFalse(phoneOnly.shouldUseEarbudMic(earbudsConnected = true, musicPlaying = false, windowOrWakeActive = true))
+        assertFalse(phoneOnly.shouldUseEarbudMic(earbudsConnected = true, musicPlaying = true, windowOrWakeActive = true))
     }
 }

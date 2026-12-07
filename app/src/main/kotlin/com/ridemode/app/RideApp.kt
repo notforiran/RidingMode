@@ -134,8 +134,14 @@ class RideApp : Application() {
         )
 
         val focusController = AudioFocusController(this, sink)
-        val btMonitor = BluetoothAudioMonitor(this, sink)
         val earcon = EarconPlayer(sink)
+        var speakerRef: AndroidSpeaker? = null
+        val btMonitor = BluetoothAudioMonitor(
+            context = this,
+            diag = sink,
+            listenerComponent = listenerComponent,
+            isOwnGuidancePlaying = { (speakerRef?.isSpeaking?.value == true) || earcon.isPlaying },
+        )
         val speechEngine = VoskSpeechEngine(this, sink)
         lateinit var wakeGate: WakeGate
         wakeGate = WakeGate(
@@ -155,8 +161,9 @@ class RideApp : Application() {
                 btMonitor.findBuiltInMicDevice()
             },
             shouldUseBtScoProvider = {
-                settingsFlow.value.inputSource.shouldUseOnDemandEarbudMic(
+                settingsFlow.value.inputSource.shouldUseEarbudMic(
                     earbudsConnected = btMonitor.isBluetoothHeadsetConnected(),
+                    musicPlaying = btMonitor.isMusicPlaying(),
                     windowOrWakeActive = wakeGate.isBtScoRequestedForSpeech(),
                 )
             },
@@ -175,7 +182,7 @@ class RideApp : Application() {
             diag = sink,
             scope = appScope,
             onCooldownNeeded = { ms -> wakeGate.setTtsSpeaking(false, cooldownMs = ms) },
-        )
+        ).also { speakerRef = it }
         val contactIndex = AndroidContactIndex(this)
         val callControl = AndroidCallControl(this, sink)
         val phoneMonitor = PhoneStateMonitor(this)

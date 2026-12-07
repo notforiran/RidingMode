@@ -1,9 +1,15 @@
 package com.ridemode.app.audio
 
+import android.content.ComponentName
 import android.content.Context
+import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -22,19 +28,29 @@ data class AudioRouteState(
 )
 
 /**
- * Monitors Bluetooth & wired headset presence via [AudioManager.registerAudioDeviceCallback].
- * Stays passively registered so the UI always reflects real-time connections even when Idle/Off.
+ * Monitors Bluetooth & wired headset presence via [AudioManager.registerAudioDeviceCallback]
+ * plus real-time external music playback so Smart Auto can keep BT mic ready when idle/paused
+ * and preserve Stereo A2DP music when music plays.
  */
 class BluetoothAudioMonitor(
     context: Context,
     private val diag: DiagSink,
+    private val listenerComponent: ComponentName? = null,
+    private val isOwnGuidancePlaying: () -> Boolean = { false },
     private val now: () -> Long = System::currentTimeMillis,
 ) {
-    private val audioManager = context.getSystemService(AudioManager::class.java)
+    private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(AudioManager::class.java)
+    private val sessionManager = appContext.getSystemService(MediaSessionManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var registered = false
+    private var playbackRegistered = false
+    private var sessionsListenerRegistered = false
     private var prevBtCommAvailable = false
     private var onPresenceChanged: ((Boolean) -> Unit)? = null
+    private val musicTracker = MusicPlaybackTracker(pauseDebounceMs = 800L, pauseHintHoldMs = 700L, now = now)
+    private val trackedControllers = mutableMapOf<MediaController, MediaController.Callback>()
+    private val pauseDebounceRunnable = Runnable { evaluateMusicPlayback() }
 
     private val _route = MutableStateFlow(AudioRouteState())
     val route: StateFlow<AudioRouteState> = _route.asStateFlow()
@@ -49,6 +65,17 @@ class BluetoothAudioMonitor(
         }
     }
 
+    private val playbackCallback = object : AudioManager.AudioPlaybackCallback() {
+        override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+            evaluateMusicPlayback()
+        }
+    }
+
+    private val activeSessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
+        syncMediaControllerCallbacks(controllers.orEmpty())
+        evaluateMusicPlayback()
+    }
+
     /** Starts live UI tracking of connected audio devices. Safe to call once in Application.onCreate. */
     fun observePassive() {
         if (!registered) {
@@ -61,13 +88,167 @@ class BluetoothAudioMonitor(
     fun start(onChanged: (Boolean) -> Unit): Boolean {
         onPresenceChanged = onChanged
         observePassive()
+        startPlaybackMonitoring()
         return refresh(notify = false)
     }
 
     fun stop() {
         onPresenceChanged = null
+        stopPlaybackMonitoring()
         clearEarbudMicRouting()
         refresh(notify = false)
+    }
+
+    fun isMusicPlaying(): Boolean = musicTracker.isPlaying
+
+    fun isUsingEarbudMic(): Boolean = _route.value.inputLabel == "Headset mic"
+
+    fun onExplicitPauseCommand() {
+        mainHandler.removeCallbacks(pauseDebounceRunnable)
+        musicTracker.onExplicitPauseCommand()
+    }
+
+    fun onExplicitPlayCommand() {
+        mainHandler.removeCallbacks(pauseDebounceRunnable)
+        musicTracker.onExplicitPlayCommand()
+        mainHandler.post { evaluateMusicPlayback() }
+    }
+
+    fun refreshPlaybackState() {
+        mainHandler.post { evaluateMusicPlayback() }
+    }
+
+    private fun startPlaybackMonitoring() {
+        if (!playbackRegistered) {
+            try {
+                audioManager.registerAudioPlaybackCallback(playbackCallback, mainHandler)
+                playbackRegistered = true
+            } catch (_: Exception) {
+            }
+        }
+        val component = listenerComponent
+        if (component != null && !sessionsListenerRegistered) {
+            try {
+                sessionManager?.addOnActiveSessionsChangedListener(activeSessionsListener, component, mainHandler)
+                sessionsListenerRegistered = true
+                syncMediaControllerCallbacks(sessionManager?.getActiveSessions(component).orEmpty())
+            } catch (_: SecurityException) {
+            } catch (_: Exception) {
+            }
+        }
+        musicTracker.reset(queryRawMusicPlaying())
+    }
+
+    private fun stopPlaybackMonitoring() {
+        mainHandler.removeCallbacks(pauseDebounceRunnable)
+        if (playbackRegistered) {
+            try {
+                audioManager.unregisterAudioPlaybackCallback(playbackCallback)
+            } catch (_: Exception) {
+            }
+            playbackRegistered = false
+        }
+        if (sessionsListenerRegistered) {
+            try {
+                sessionManager?.removeOnActiveSessionsChangedListener(activeSessionsListener)
+            } catch (_: Exception) {
+            }
+            sessionsListenerRegistered = false
+        }
+        syncMediaControllerCallbacks(emptyList())
+        musicTracker.reset(false)
+    }
+
+    private fun syncMediaControllerCallbacks(controllers: List<MediaController>) {
+        val ownPkg = appContext.packageName
+        val external = controllers.filter { it.packageName != ownPkg }
+        val toRemove = trackedControllers.keys.filter { it !in external }
+        for (c in toRemove) {
+            val cb = trackedControllers.remove(c)
+            if (cb != null) {
+                try {
+                    c.unregisterCallback(cb)
+                } catch (_: Exception) {
+                }
+            }
+        }
+        for (c in external) {
+            if (c !in trackedControllers) {
+                val cb = object : MediaController.Callback() {
+                    override fun onPlaybackStateChanged(state: PlaybackState?) {
+                        evaluateMusicPlayback()
+                    }
+                }
+                try {
+                    c.registerCallback(cb, mainHandler)
+                    trackedControllers[c] = cb
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun evaluateMusicPlayback() {
+        val raw = queryRawMusicPlaying()
+        musicTracker.onRawState(raw)
+        mainHandler.removeCallbacks(pauseDebounceRunnable)
+        if (!raw && musicTracker.isPlaying) {
+            // Re-evaluate after debounce window so brief gaps between playlist tracks don't flip SCO.
+            mainHandler.postDelayed(pauseDebounceRunnable, 820L)
+        }
+    }
+
+    private fun queryRawMusicPlaying(): Boolean {
+        val ownPackage = appContext.packageName
+        val component = listenerComponent
+        if (component != null) {
+            try {
+                val sessions = sessionManager?.getActiveSessions(component).orEmpty()
+                    .filter { it.packageName != ownPackage }
+                if (sessions.any { isSessionActivelyPlaying(it.playbackState?.state) }) {
+                    return true
+                }
+                if (sessions.isNotEmpty() && !audioManager.isMusicActive) {
+                    return false
+                }
+                if (sessions.any {
+                        val st = it.playbackState?.state
+                        st == PlaybackState.STATE_PAUSED || st == PlaybackState.STATE_STOPPED
+                    }
+                ) {
+                    return false
+                }
+            } catch (_: SecurityException) {
+            } catch (_: Exception) {
+            }
+        }
+
+        if (!audioManager.isMusicActive || isOwnGuidancePlaying()) {
+            return false
+        }
+        val configs = try {
+            audioManager.activePlaybackConfigurations
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (configs.isEmpty()) return true
+        return configs.any { cfg ->
+            val usage = cfg.audioAttributes.usage
+            usage == AudioAttributes.USAGE_MEDIA ||
+                usage == AudioAttributes.USAGE_GAME ||
+                usage == AudioAttributes.USAGE_UNKNOWN
+        }
+    }
+
+    private fun isSessionActivelyPlaying(state: Int?): Boolean = when (state) {
+        PlaybackState.STATE_PLAYING,
+        PlaybackState.STATE_BUFFERING,
+        PlaybackState.STATE_FAST_FORWARDING,
+        PlaybackState.STATE_REWINDING,
+        PlaybackState.STATE_SKIPPING_TO_NEXT,
+        PlaybackState.STATE_SKIPPING_TO_PREVIOUS,
+        PlaybackState.STATE_CONNECTING -> true
+        else -> false
     }
 
     fun isEarbudsConnected(): Boolean {

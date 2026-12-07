@@ -194,7 +194,11 @@ fun MainScreen(
         ) {
             InfoChip(
                 label = "Mic",
-                value = route.inputLabel,
+                value = if (route.earbudsConnected && route.inputLabel == "Phone mic") {
+                    "Phone mic (Stereo)"
+                } else {
+                    route.inputLabel
+                },
                 modifier = Modifier.weight(1f),
             )
             InfoChip(

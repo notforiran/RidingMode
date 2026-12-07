@@ -1,18 +1,31 @@
 package com.ridemode.app.settings
 
 enum class InputSource {
-    /** Smart Auto (default): keeps Stereo A2DP music while idle; switches to BT mic only after hearing "Ride" / active windows. */
+    /**
+     * Smart Auto (default):
+     * - When music is NOT playing -> uses BT earbud mic continuously (no music to degrade).
+     * - When music IS playing -> keeps Phone mic for Stereo A2DP music, switching to BT earbud mic
+     *   immediately when "Ride" / an active response window is open, and restoring BT earbud mic
+     *   when music pauses/stops.
+     */
     AUTO,
     /** Always prefer Bluetooth earbud mic (forces mono HFP audio continuously while Ride Mode runs). */
     EARBUD_MIC,
     /** Manual override: always keep built-in phone mic to preserve stereo A2DP music quality. */
     PHONE_MIC;
 
-    fun shouldUseContinuousEarbudMic(earbudsConnected: Boolean): Boolean =
-        earbudsConnected && this == EARBUD_MIC
-
-    fun shouldUseOnDemandEarbudMic(earbudsConnected: Boolean, windowOrWakeActive: Boolean): Boolean =
-        earbudsConnected && (this == EARBUD_MIC || (this == AUTO && windowOrWakeActive))
+    fun shouldUseEarbudMic(
+        earbudsConnected: Boolean,
+        musicPlaying: Boolean,
+        windowOrWakeActive: Boolean,
+    ): Boolean {
+        if (!earbudsConnected) return false
+        return when (this) {
+            EARBUD_MIC -> true
+            PHONE_MIC -> false
+            AUTO -> !musicPlaying || windowOrWakeActive
+        }
+    }
 }
 
 enum class DefaultSimMode { ASK, SIM_1, SIM_2 }

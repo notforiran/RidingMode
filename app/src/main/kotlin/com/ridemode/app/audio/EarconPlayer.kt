@@ -23,6 +23,10 @@ class EarconPlayer(
     private val readyPipPcm: ShortArray = synthesizeReadyPip()
     private val revPcm: ShortArray = synthesizeMotorcycleRev()
 
+    @Volatile
+    var isPlaying: Boolean = false
+        private set
+
     fun playWakeChime() {
         playPcm(wakePcm, recordDiag = true)
     }
@@ -56,6 +60,7 @@ class EarconPlayer(
                 .setTransferMode(AudioTrack.MODE_STATIC)
                 .build()
             track.write(pcm, 0, pcm.size)
+            isPlaying = true
             track.play()
             if (recordDiag) {
                 diag.record(DiagEvent(now(), Subsystem.AUDIO, DiagCode.EARCON_PLAYED))
@@ -67,10 +72,12 @@ class EarconPlayer(
                     track.stop()
                 } catch (_: Exception) {
                 } finally {
+                    isPlaying = false
                     try { track.release() } catch (_: Exception) { }
                 }
             }.start()
         } catch (_: Exception) {
+            isPlaying = false
             // Audio cue failure is non-fatal.
         }
     }

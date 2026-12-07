@@ -94,7 +94,11 @@ class RideCoordinator(
     @Volatile private var shuttingDown = false
 
     private fun shouldUseEarbudMic(): Boolean =
-        settingsFlow.value.inputSource.shouldUseContinuousEarbudMic(btMonitor.isBluetoothHeadsetConnected())
+        settingsFlow.value.inputSource.shouldUseEarbudMic(
+            earbudsConnected = btMonitor.isBluetoothHeadsetConnected(),
+            musicPlaying = btMonitor.isMusicPlaying(),
+            windowOrWakeActive = wakeGate.isBtScoRequestedForSpeech(),
+        )
 
     private fun refreshMicRouting(forceRestartListening: Boolean) {
         if (shuttingDown) return
@@ -187,7 +191,7 @@ class RideCoordinator(
                 GrammarBuilder.listeningPhrases(allTargets, includeEndCall = allowEndCall),
             )
             if (shuttingDown || controller.state.value !is RideState.Starting) return@launch
-            lastAppliedEarbudMic = btMonitor.applyInputRouting(shouldUseEarbudMic())
+            lastAppliedEarbudMic = shouldUseEarbudMic()
             wakeGate.startListening()
             activeListening = true
             controller.dispatch(RideEvent.Started(earbudsPresent = true))
@@ -307,6 +311,7 @@ class RideCoordinator(
                 }
             }
             VoiceCommand.Play -> scope.launch {
+                btMonitor.onExplicitPlayCommand()
                 val hasNotif = permissionProvider().notificationListenerEnabled
                 when (val res = mediaControl.playOrResume(settingsFlow.value.defaultPlayerPackage, hasNotif)) {
                     is MediaOpResult.PlayerLaunched -> {
@@ -321,10 +326,15 @@ class RideCoordinator(
                         speakWithCooldown("No active media", SpeechPriority.COMMAND_REPLY)
                     MediaOpResult.Ok -> Unit
                 }
+                btMonitor.refreshPlaybackState()
             }
             VoiceCommand.Pause -> {
                 val res = mediaControl.pause(permissionProvider().notificationListenerEnabled)
-                if (res != MediaOpResult.Ok) speakWithCooldown("No active media", SpeechPriority.COMMAND_REPLY)
+                if (res == MediaOpResult.Ok) {
+                    btMonitor.onExplicitPauseCommand()
+                } else {
+                    speakWithCooldown("No active media", SpeechPriority.COMMAND_REPLY)
+                }
             }
             VoiceCommand.Next -> {
                 val res = mediaControl.next(permissionProvider().notificationListenerEnabled)
