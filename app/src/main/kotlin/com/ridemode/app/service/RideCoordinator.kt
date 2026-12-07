@@ -136,6 +136,8 @@ class RideCoordinator(
 
     fun startSession() {
         shuttingDown = false
+        pendingOp = null
+        wakeGate.setWindowMode(null)
         btMonitor.start {
             if (!shuttingDown && controller.state.value !is RideState.InCall) {
                 refreshMicRouting(forceRestartListening = false)
@@ -210,6 +212,7 @@ class RideCoordinator(
         lastAppliedEarbudMic = null
         incomingAnnounced = false
         pendingOp = null
+        wakeGate.setWindowMode(null)
         activeListening = false
         notifHoldQueue.clear()
         mediaControl.pauseForShutdown(permissionProvider().notificationListenerEnabled)

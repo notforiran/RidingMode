@@ -167,13 +167,18 @@ class WakeGate(
         epoch.incrementAndGet()
         captureJob?.cancel()
         captureJob = null
+        activeWindow = null
         awakeUntilMs = 0L
         btScoPromotedForWake = false
         ttsMuteUntilMs = 0L
+        cooldownUntilMs = 0L
         hearingStartedAtMs = 0L
         earconPlayedForUtterance = false
+        lastPartialCmdId = null
+        partialStableHits = 0
         _phase.value = SpeechCyclePhase.IDLE
         vad.reset()
+        engine.reset()
     }
 
     fun release() {
@@ -341,12 +346,13 @@ class WakeGate(
                     }
                 } else {
                     val hyp = engine.finalResult()
+                    val alreadyChiming = earconPlayedForUtterance
                     hearingStartedAtMs = 0L
                     earconPlayedForUtterance = false
                     lastPartialCmdId = null
                     partialStableHits = 0
                     if (hyp != null) {
-                        dispatchHypothesis(myEpoch, hyp, speechEndMs = now())
+                        dispatchHypothesis(myEpoch, hyp, speechEndMs = now(), alreadyChiming = alreadyChiming)
                     }
                     _phase.value = SpeechCyclePhase.ARMED
                     if (shouldUseBtScoProvider() != sessionUsesBtSco) {
@@ -434,7 +440,12 @@ class WakeGate(
         }
     }
 
-    private fun dispatchHypothesis(myEpoch: Long, hyp: SpeechHypothesis, speechEndMs: Long) {
+    private fun dispatchHypothesis(
+        myEpoch: Long,
+        hyp: SpeechHypothesis,
+        speechEndMs: Long,
+        alreadyChiming: Boolean = false,
+    ) {
         if (epoch.get() != myEpoch) return
         val window = activeWindow
         if (window != null) {
@@ -469,9 +480,11 @@ class WakeGate(
                 // and promote BT SCO earbud mic ONLY during this active command window if AUTO mode is on.
                 awakeUntilMs = now() + AWAKE_WINDOW_MS
                 btScoPromotedForWake = true
-                _wakeCount.value = _wakeCount.value + 1
-                diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_WAKE_DETECTED))
-                if (!earconPlayedForUtterance) earcon.playWakeChime()
+                if (!alreadyChiming) {
+                    _wakeCount.value = _wakeCount.value + 1
+                    diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_WAKE_DETECTED))
+                    earcon.playWakeChime()
+                }
             }
             is ParseResult.Rejected -> {
                 val code = when (res.reason) {
