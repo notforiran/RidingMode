@@ -59,6 +59,7 @@ class WakeGate(
     private val scope: CoroutineScope,
     private val onEvent: (WakeGateEvent) -> Unit,
     private val preferredInputProvider: () -> AudioDeviceInfo? = { null },
+    private val builtInMicProvider: () -> AudioDeviceInfo? = { null },
     private val shouldUseBtScoProvider: () -> Boolean = { false },
     private val onSwitchBtRoute: (Boolean) -> Unit = {},
     private val onCaptureClosed: () -> Unit = {},
@@ -186,7 +187,7 @@ class WakeGate(
         var attempt = 0
         var desiredBt = shouldUseBtScoProvider()
         onSwitchBtRoute(desiredBt)
-        if (desiredBt) delay(200L)
+        if (desiredBt) delay(350L)
 
         while (scope.isActive && epoch.get() == myEpoch) {
             val exit = runSingleAudioRecordSession(myEpoch, desiredBt)
@@ -198,7 +199,7 @@ class WakeGate(
                     desiredBt = shouldUseBtScoProvider()
                     onSwitchBtRoute(desiredBt)
                     if (desiredBt) {
-                        delay(200L)
+                        delay(350L)
                         if (awakeUntilMs > 0L) {
                             awakeUntilMs = maxOf(awakeUntilMs, now() + AWAKE_WINDOW_MS)
                         }
@@ -230,11 +231,11 @@ class WakeGate(
         )
         if (minBuf <= 0) return SessionExit.IO_ERROR
         val bufferSize = maxOf(minBuf * 2, 6400)
-        val btInput = if (sessionUsesBtSco) preferredInputProvider() else null
+        val targetDevice = if (sessionUsesBtSco) preferredInputProvider() else builtInMicProvider()
         val audioSource = if (sessionUsesBtSco) {
             MediaRecorder.AudioSource.VOICE_COMMUNICATION
         } else {
-            MediaRecorder.AudioSource.VOICE_RECOGNITION
+            MediaRecorder.AudioSource.MIC
         }
         val record = try {
             AudioRecord(
@@ -244,8 +245,8 @@ class WakeGate(
                 AudioFormat.ENCODING_PCM_16BIT,
                 bufferSize,
             ).also { rec ->
-                if (btInput != null && rec.state == AudioRecord.STATE_INITIALIZED) {
-                    rec.preferredDevice = btInput
+                if (targetDevice != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+                    rec.preferredDevice = targetDevice
                 }
             }
         } catch (_: Exception) {
@@ -261,7 +262,6 @@ class WakeGate(
         } else null
 
         val frame = ShortArray(1600) // 100 ms chunks at 16 kHz
-        var consecutiveZeroFrames = 0
         return try {
             record.startRecording()
             _phase.value = SpeechCyclePhase.ARMED
@@ -273,19 +273,8 @@ class WakeGate(
                 if (read < 0) return SessionExit.IO_ERROR
                 if (read == 0) continue
 
-                val rawPeak = vad.peakAmplitude(frame, read)
-                if (rawPeak == 0) {
-                    consecutiveZeroFrames++
-                    if (consecutiveZeroFrames >= 15) {
-                        // Post-call HAL deadlock: reopen AudioRecord cleanly.
-                        return SessionExit.IO_ERROR
-                    }
-                } else {
-                    consecutiveZeroFrames = 0
-                }
-
                 if (samplePeakTap) {
-                    onEvent(WakeGateEvent.MicSampleAmplitude(rawPeak))
+                    onEvent(WakeGateEvent.MicSampleAmplitude(vad.peakAmplitude(frame, read)))
                 }
 
                 // Strip low-frequency wind/engine rumble before VAD and Vosk.

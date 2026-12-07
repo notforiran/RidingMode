@@ -151,6 +151,9 @@ class RideApp : Application() {
                     null
                 }
             },
+            builtInMicProvider = {
+                btMonitor.findBuiltInMicDevice()
+            },
             shouldUseBtScoProvider = {
                 settingsFlow.value.inputSource.shouldUseOnDemandEarbudMic(
                     earbudsConnected = btMonitor.isBluetoothHeadsetConnected(),

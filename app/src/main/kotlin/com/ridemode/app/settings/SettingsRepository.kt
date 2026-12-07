@@ -34,7 +34,7 @@ class SettingsRepository(private val context: Context) {
         val schema = prefs[Keys.INPUT_SOURCE_SCHEMA] ?: 1
         val resolvedSource = when {
             rawSource == null -> InputSource.AUTO
-            schema < 2 && rawSource == InputSource.PHONE_MIC -> InputSource.AUTO
+            schema < 3 -> InputSource.AUTO
             else -> rawSource
         }
         RideSettings(
@@ -54,7 +54,7 @@ class SettingsRepository(private val context: Context) {
     suspend fun setInputSource(source: InputSource) {
         context.rideSettingsDataStore.edit {
             it[Keys.INPUT_SOURCE] = source.name
-            it[Keys.INPUT_SOURCE_SCHEMA] = 2
+            it[Keys.INPUT_SOURCE_SCHEMA] = 3
         }
     }
 

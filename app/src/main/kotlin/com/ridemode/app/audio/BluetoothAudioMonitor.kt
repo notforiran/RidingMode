@@ -142,6 +142,11 @@ class BluetoothAudioMonitor(
         return inputs.firstOrNull { isBluetoothCommDevice(it.type) }
     }
 
+    fun findBuiltInMicDevice(): AudioDeviceInfo? {
+        val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+        return inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+    }
+
     @Suppress("DEPRECATION")
     fun clearEarbudMicRouting() {
         try {
