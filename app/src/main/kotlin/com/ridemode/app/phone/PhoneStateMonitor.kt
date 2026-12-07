@@ -44,9 +44,11 @@ class PhoneStateMonitor(private val context: Context) {
                         }
                     }
                     TelephonyManager.EXTRA_STATE_IDLE -> {
-                        if (lastState != state) {
+                        if (lastState != null && lastState != state) {
                             lastState = state
                             onSignal(CallSignal.Idle)
+                        } else {
+                            lastState = state
                         }
                     }
                 }

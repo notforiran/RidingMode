@@ -102,6 +102,20 @@ class BluetoothAudioMonitor(
 
     fun isMusicPlaying(): Boolean = musicTracker.isPlaying
 
+    fun activePlayingPackage(): String? {
+        val component = listenerComponent ?: return null
+        val ownPackage = appContext.packageName
+        return try {
+            sessionManager?.getActiveSessions(component).orEmpty()
+                .firstOrNull { it.packageName != ownPackage && isSessionActivelyPlaying(it.playbackState?.state) }
+                ?.packageName
+        } catch (_: SecurityException) {
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun isUsingEarbudMic(): Boolean = _route.value.inputLabel == "Headset mic"
 
     fun onExplicitPauseCommand() {

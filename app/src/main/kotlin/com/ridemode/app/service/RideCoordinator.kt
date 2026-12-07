@@ -91,6 +91,7 @@ class RideCoordinator(
     private var incomingAnnounced = false
     private var callAudioSessionActive = false
     private var wasMusicPlayingBeforeCall = false
+    private var preCallMusicPackage: String? = null
     private var contactsCache: List<ContactEntry> = emptyList()
     private var activeListening = false
     @Volatile private var shuttingDown = false
@@ -145,6 +146,7 @@ class RideCoordinator(
         pendingOp = null
         callAudioSessionActive = false
         wasMusicPlayingBeforeCall = false
+        preCallMusicPackage = null
         wakeGate.setWindowMode(null)
         btMonitor.start {
             if (!shuttingDown && controller.state.value !is RideState.InCall) {
@@ -221,6 +223,7 @@ class RideCoordinator(
         incomingAnnounced = false
         callAudioSessionActive = false
         wasMusicPlayingBeforeCall = false
+        preCallMusicPackage = null
         pendingOp = null
         wakeGate.setWindowMode(null)
         activeListening = false
@@ -466,7 +469,8 @@ class RideCoordinator(
             is CallSignal.Ringing -> {
                 if (!callAudioSessionActive) {
                     btMonitor.refreshPlaybackStateSync()
-                    wasMusicPlayingBeforeCall = btMonitor.isMusicPlaying()
+                    preCallMusicPackage = btMonitor.activePlayingPackage()
+                    wasMusicPlayingBeforeCall = preCallMusicPackage != null || btMonitor.isMusicPlaying()
                     callAudioSessionActive = true
                 }
                 val num = signal.incomingNumber?.takeIf { it.isNotBlank() }
@@ -509,7 +513,8 @@ class RideCoordinator(
             CallSignal.Offhook -> {
                 if (!callAudioSessionActive) {
                     btMonitor.refreshPlaybackStateSync()
-                    wasMusicPlayingBeforeCall = btMonitor.isMusicPlaying()
+                    preCallMusicPackage = btMonitor.activePlayingPackage()
+                    wasMusicPlayingBeforeCall = preCallMusicPackage != null || btMonitor.isMusicPlaying()
                     callAudioSessionActive = true
                 }
                 incomingDelayJob?.cancel()
@@ -533,7 +538,9 @@ class RideCoordinator(
                 btRouteSettleJob?.cancel()
                 incomingAnnounced = false
                 val shouldResumeMusic = wasMusicPlayingBeforeCall
+                val resumeMusicPackage = preCallMusicPackage ?: settingsFlow.value.defaultPlayerPackage
                 wasMusicPlayingBeforeCall = false
+                preCallMusicPackage = null
                 callAudioSessionActive = false
                 // Close any unanswered INCOMING_CALL window so missed calls return cleanly to Listening.
                 cancelPendingWindow(closeState = true)
@@ -548,7 +555,7 @@ class RideCoordinator(
                             if (shouldResumeMusic && !btMonitor.isMusicPlaying()) {
                                 btMonitor.onExplicitPlayCommand()
                                 mediaControl.playOrResume(
-                                    settingsFlow.value.defaultPlayerPackage,
+                                    resumeMusicPackage,
                                     permissionProvider().notificationListenerEnabled,
                                 )
                                 delay(350L)
