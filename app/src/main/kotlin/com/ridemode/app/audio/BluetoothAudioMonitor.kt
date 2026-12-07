@@ -48,6 +48,7 @@ class BluetoothAudioMonitor(
     private var sessionsListenerRegistered = false
     private var prevBtCommAvailable = false
     private var onPresenceChanged: ((Boolean) -> Unit)? = null
+    private val playbackLock = Any()
     private val musicTracker = MusicPlaybackTracker(pauseDebounceMs = 800L, pauseHintHoldMs = 700L, now = now)
     private val trackedControllers = mutableMapOf<MediaController, MediaController.Callback>()
     private val pauseDebounceRunnable = Runnable { evaluateMusicPlayback() }
@@ -105,17 +106,25 @@ class BluetoothAudioMonitor(
 
     fun onExplicitPauseCommand() {
         mainHandler.removeCallbacks(pauseDebounceRunnable)
-        musicTracker.onExplicitPauseCommand()
+        synchronized(playbackLock) {
+            musicTracker.onExplicitPauseCommand()
+        }
     }
 
     fun onExplicitPlayCommand() {
         mainHandler.removeCallbacks(pauseDebounceRunnable)
-        musicTracker.onExplicitPlayCommand()
+        synchronized(playbackLock) {
+            musicTracker.onExplicitPlayCommand()
+        }
         mainHandler.post { evaluateMusicPlayback() }
     }
 
     fun refreshPlaybackState() {
         mainHandler.post { evaluateMusicPlayback() }
+    }
+
+    fun refreshPlaybackStateSync() {
+        evaluateMusicPlayback()
     }
 
     private fun startPlaybackMonitoring() {
@@ -136,7 +145,9 @@ class BluetoothAudioMonitor(
             } catch (_: Exception) {
             }
         }
-        musicTracker.reset(queryRawMusicPlaying())
+        synchronized(playbackLock) {
+            musicTracker.reset(queryRawMusicPlaying())
+        }
     }
 
     private fun stopPlaybackMonitoring() {
@@ -156,7 +167,9 @@ class BluetoothAudioMonitor(
             sessionsListenerRegistered = false
         }
         syncMediaControllerCallbacks(emptyList())
-        musicTracker.reset(false)
+        synchronized(playbackLock) {
+            musicTracker.reset(false)
+        }
     }
 
     private fun syncMediaControllerCallbacks(controllers: List<MediaController>) {
@@ -190,9 +203,12 @@ class BluetoothAudioMonitor(
 
     private fun evaluateMusicPlayback() {
         val raw = queryRawMusicPlaying()
-        musicTracker.onRawState(raw)
+        val stillPlaying = synchronized(playbackLock) {
+            musicTracker.onRawState(raw)
+            musicTracker.isPlaying
+        }
         mainHandler.removeCallbacks(pauseDebounceRunnable)
-        if (!raw && musicTracker.isPlaying) {
+        if (!raw && stillPlaying) {
             // Re-evaluate after debounce window so brief gaps between playlist tracks don't flip SCO.
             mainHandler.postDelayed(pauseDebounceRunnable, 820L)
         }
@@ -316,6 +332,20 @@ class BluetoothAudioMonitor(
         _route.value = _route.value.copy(inputLabel = "Phone mic")
         diag.record(DiagEvent(now(), Subsystem.AUDIO, DiagCode.INPUT_PHONE_MIC))
         return false
+    }
+
+    @Suppress("DEPRECATION")
+    fun ensureEarbudMicRoutingActive() {
+        if (!isBluetoothHeadsetConnected()) return
+        val needsReassert = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audioManager.mode != AudioManager.MODE_IN_COMMUNICATION ||
+                !isBluetoothCommDevice(audioManager.communicationDevice?.type ?: -1)
+        } else {
+            audioManager.mode != AudioManager.MODE_IN_COMMUNICATION || !audioManager.isBluetoothScoOn
+        }
+        if (needsReassert) {
+            applyInputRouting(true)
+        }
     }
 
     fun findBluetoothInputDevice(): AudioDeviceInfo? {
