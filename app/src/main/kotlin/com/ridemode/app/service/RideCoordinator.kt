@@ -94,7 +94,7 @@ class RideCoordinator(
     @Volatile private var shuttingDown = false
 
     private fun shouldUseEarbudMic(): Boolean =
-        settingsFlow.value.inputSource.shouldUseEarbudMic(btMonitor.isBluetoothHeadsetConnected())
+        settingsFlow.value.inputSource.shouldUseContinuousEarbudMic(btMonitor.isBluetoothHeadsetConnected())
 
     private fun refreshMicRouting(forceRestartListening: Boolean) {
         if (shuttingDown) return

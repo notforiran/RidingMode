@@ -36,6 +36,8 @@ import kotlin.coroutines.cancellation.CancellationException
 
 enum class SpeechCyclePhase { IDLE, ARMED, HEARING, COOLDOWN }
 
+private enum class SessionExit { STOPPED_BY_EPOCH, REOPEN_MIC_SWITCH, IO_ERROR }
+
 sealed interface WakeGateEvent {
     data class CommandRecognized(val command: VoiceCommand, val latencyMs: Long) : WakeGateEvent
     data class WindowAnswered(val command: WindowCommand, val kind: WindowKind, val latencyMs: Long) : WakeGateEvent
@@ -57,7 +59,8 @@ class WakeGate(
     private val scope: CoroutineScope,
     private val onEvent: (WakeGateEvent) -> Unit,
     private val preferredInputProvider: () -> AudioDeviceInfo? = { null },
-    private val preferVoiceCommSourceProvider: () -> Boolean = { false },
+    private val shouldUseBtScoProvider: () -> Boolean = { false },
+    private val onSwitchBtRoute: (Boolean) -> Unit = {},
     private val onCaptureClosed: () -> Unit = {},
     private val now: () -> Long = System::currentTimeMillis,
 ) {
@@ -75,9 +78,12 @@ class WakeGate(
     @Volatile private var earconPlayedForUtterance: Boolean = false
     @Volatile private var samplePeakTap: Boolean = false
     @Volatile private var knownContactTokens: Set<String> = emptySet()
+    @Volatile private var btScoPromotedForWake: Boolean = false
     private var hearingStartedAtMs: Long = 0L
     private var lastPartialCmdId: String? = null
     private var partialStableHits: Int = 0
+
+    fun isBtScoRequestedForSpeech(): Boolean = btScoPromotedForWake || activeWindow != null
 
     companion object {
         private const val AWAKE_WINDOW_MS = 8_000L
@@ -130,6 +136,7 @@ class WakeGate(
         val prevJob = captureJob
         dupGuard.reset()
         awakeUntilMs = 0L
+        btScoPromotedForWake = false
         ttsMuteUntilMs = 0L
         cooldownUntilMs = 0L
         hearingStartedAtMs = 0L
@@ -160,6 +167,7 @@ class WakeGate(
         captureJob?.cancel()
         captureJob = null
         awakeUntilMs = 0L
+        btScoPromotedForWake = false
         ttsMuteUntilMs = 0L
         hearingStartedAtMs = 0L
         earconPlayedForUtterance = false
@@ -176,32 +184,54 @@ class WakeGate(
     private suspend fun runCaptureLoopWithRetry(myEpoch: Long) {
         val backoffs = longArrayOf(500L, 1_000L, 2_000L)
         var attempt = 0
+        var desiredBt = shouldUseBtScoProvider()
+        onSwitchBtRoute(desiredBt)
+        if (desiredBt) delay(200L)
+
         while (scope.isActive && epoch.get() == myEpoch) {
-            val ok = runSingleAudioRecordSession(myEpoch)
-            if (ok || epoch.get() != myEpoch || !scope.isActive) return
-            if (attempt >= backoffs.size) {
-                diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_MIC_ERROR, Outcome.ERROR))
-                onEvent(WakeGateEvent.FatalError(FaultReason.MIC_UNAVAILABLE))
-                return
+            val exit = runSingleAudioRecordSession(myEpoch, desiredBt)
+            if (epoch.get() != myEpoch || !scope.isActive) return
+            when (exit) {
+                SessionExit.STOPPED_BY_EPOCH -> return
+                SessionExit.REOPEN_MIC_SWITCH -> {
+                    attempt = 0
+                    desiredBt = shouldUseBtScoProvider()
+                    onSwitchBtRoute(desiredBt)
+                    if (desiredBt) {
+                        delay(200L)
+                        if (awakeUntilMs > 0L) {
+                            awakeUntilMs = maxOf(awakeUntilMs, now() + AWAKE_WINDOW_MS)
+                        }
+                    }
+                    engine.reset()
+                    vad.reset()
+                }
+                SessionExit.IO_ERROR -> {
+                    if (attempt >= backoffs.size) {
+                        diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_MIC_ERROR, Outcome.ERROR))
+                        onEvent(WakeGateEvent.FatalError(FaultReason.MIC_UNAVAILABLE))
+                        return
+                    }
+                    diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_SESSION_RETRY))
+                    delay(backoffs[attempt])
+                    attempt++
+                }
             }
-            diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_SESSION_RETRY))
-            delay(backoffs[attempt])
-            attempt++
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun runSingleAudioRecordSession(myEpoch: Long): Boolean {
+    private fun runSingleAudioRecordSession(myEpoch: Long, sessionUsesBtSco: Boolean): SessionExit {
         val sampleRate = 16_000
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
         )
-        if (minBuf <= 0) return false
+        if (minBuf <= 0) return SessionExit.IO_ERROR
         val bufferSize = maxOf(minBuf * 2, 6400)
-        val btInput = preferredInputProvider()
-        val audioSource = if (btInput != null || preferVoiceCommSourceProvider()) {
+        val btInput = if (sessionUsesBtSco) preferredInputProvider() else null
+        val audioSource = if (sessionUsesBtSco) {
             MediaRecorder.AudioSource.VOICE_COMMUNICATION
         } else {
             MediaRecorder.AudioSource.VOICE_RECOGNITION
@@ -219,11 +249,11 @@ class WakeGate(
                 }
             }
         } catch (_: Exception) {
-            return false
+            return SessionExit.IO_ERROR
         }
         if (record.state != AudioRecord.STATE_INITIALIZED) {
             record.release()
-            return false
+            return SessionExit.IO_ERROR
         }
 
         val ns = if (NoiseSuppressor.isAvailable()) {
@@ -236,8 +266,11 @@ class WakeGate(
             record.startRecording()
             _phase.value = SpeechCyclePhase.ARMED
             while (epoch.get() == myEpoch) {
+                if (shouldUseBtScoProvider() != sessionUsesBtSco) {
+                    return SessionExit.REOPEN_MIC_SWITCH
+                }
                 val read = record.read(frame, 0, frame.size)
-                if (read < 0) return false
+                if (read < 0) return SessionExit.IO_ERROR
                 if (read == 0) continue
 
                 val rawPeak = vad.peakAmplitude(frame, read)
@@ -245,7 +278,7 @@ class WakeGate(
                     consecutiveZeroFrames++
                     if (consecutiveZeroFrames >= 15) {
                         // Post-call HAL deadlock: reopen AudioRecord cleanly.
-                        return false
+                        return SessionExit.IO_ERROR
                     }
                 } else {
                     consecutiveZeroFrames = 0
@@ -264,6 +297,7 @@ class WakeGate(
                 // and reset the recognizer so the next "Ride" is heard immediately.
                 if (awakeUntilMs > 0L && currentMs >= awakeUntilMs) {
                     awakeUntilMs = 0L
+                    btScoPromotedForWake = false
                     earconPlayedForUtterance = false
                     lastPartialCmdId = null
                     partialStableHits = 0
@@ -271,6 +305,9 @@ class WakeGate(
                     engine.reset()
                     vad.reset()
                     _phase.value = SpeechCyclePhase.ARMED
+                    if (shouldUseBtScoProvider() != sessionUsesBtSco) {
+                        return SessionExit.REOPEN_MIC_SWITCH
+                    }
                 }
 
                 if (currentMs < ttsMuteUntilMs || currentMs < cooldownUntilMs) {
@@ -307,6 +344,9 @@ class WakeGate(
                         partialStableHits = 0
                         cooldownUntilMs = now() + 600L
                         _phase.value = SpeechCyclePhase.COOLDOWN
+                        if (shouldUseBtScoProvider() != sessionUsesBtSco) {
+                            return SessionExit.REOPEN_MIC_SWITCH
+                        }
                     } else {
                         checkPartialWake(myEpoch)
                     }
@@ -320,13 +360,16 @@ class WakeGate(
                         dispatchHypothesis(myEpoch, hyp, speechEndMs = now())
                     }
                     _phase.value = SpeechCyclePhase.ARMED
+                    if (shouldUseBtScoProvider() != sessionUsesBtSco) {
+                        return SessionExit.REOPEN_MIC_SWITCH
+                    }
                 }
             }
-            true
+            SessionExit.STOPPED_BY_EPOCH
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
-            false
+            SessionExit.IO_ERROR
         } finally {
             try { ns?.release() } catch (_: Exception) { }
             highPass.reset()
@@ -383,6 +426,7 @@ class WakeGate(
         if (!dupGuard.shouldAccept(cmd.id)) return false
 
         awakeUntilMs = 0L
+        btScoPromotedForWake = false
         _lastLatencyMs.value = 0L
         diag.record(DiagEvent(currentMs, Subsystem.SPEECH, DiagCode.SPEECH_COMMAND_ACCEPTED, Outcome.OK, 0L))
         onEvent(WakeGateEvent.CommandRecognized(cmd, 0L))
@@ -421,6 +465,7 @@ class WakeGate(
         when (val res = CommandParser.parseListening(hyp, includeEndCall = includeEndCall, allowWithoutWake = allowWithoutWake)) {
             is ParseResult.Matched -> {
                 awakeUntilMs = 0L
+                btScoPromotedForWake = false
                 if (!dupGuard.shouldAccept(res.command.id)) {
                     diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_DUPLICATE_IGNORED, Outcome.REJECTED))
                     return
@@ -431,8 +476,10 @@ class WakeGate(
                 onEvent(WakeGateEvent.CommandRecognized(res.command, latency))
             }
             ParseResult.WakeOnly -> {
-                // User said "Ride" and paused after hearing the chime: allow 8s for the follow-up command.
+                // User said "Ride" and paused after hearing the chime: allow 8s for the follow-up command
+                // and promote BT SCO earbud mic ONLY during this active command window if AUTO mode is on.
                 awakeUntilMs = now() + AWAKE_WINDOW_MS
+                btScoPromotedForWake = true
                 _wakeCount.value = _wakeCount.value + 1
                 diag.record(DiagEvent(now(), Subsystem.SPEECH, DiagCode.SPEECH_WAKE_DETECTED))
                 if (!earconPlayedForUtterance) earcon.playWakeChime()

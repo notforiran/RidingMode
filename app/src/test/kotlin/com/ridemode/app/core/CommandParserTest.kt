@@ -146,9 +146,18 @@ class CommandParserTest {
     }
 
     @Test
-    fun `auto input source prioritizes bluetooth when connected`() {
-        assertTrue(com.ridemode.app.settings.InputSource.AUTO.shouldUseEarbudMic(earbudsConnected = true))
-        assertFalse(com.ridemode.app.settings.InputSource.AUTO.shouldUseEarbudMic(earbudsConnected = false))
-        assertFalse(com.ridemode.app.settings.InputSource.PHONE_MIC.shouldUseEarbudMic(earbudsConnected = true))
+    fun `auto input source keeps stereo when idle and promotes bluetooth only on wake window`() {
+        val auto = com.ridemode.app.settings.InputSource.AUTO
+        assertFalse(auto.shouldUseContinuousEarbudMic(earbudsConnected = true))
+        assertFalse(auto.shouldUseOnDemandEarbudMic(earbudsConnected = true, windowOrWakeActive = false))
+        assertTrue(auto.shouldUseOnDemandEarbudMic(earbudsConnected = true, windowOrWakeActive = true))
+        assertFalse(auto.shouldUseOnDemandEarbudMic(earbudsConnected = false, windowOrWakeActive = true))
+
+        val alwaysBt = com.ridemode.app.settings.InputSource.EARBUD_MIC
+        assertTrue(alwaysBt.shouldUseContinuousEarbudMic(earbudsConnected = true))
+
+        val phoneOnly = com.ridemode.app.settings.InputSource.PHONE_MIC
+        assertFalse(phoneOnly.shouldUseContinuousEarbudMic(earbudsConnected = true))
+        assertFalse(phoneOnly.shouldUseOnDemandEarbudMic(earbudsConnected = true, windowOrWakeActive = true))
     }
 }

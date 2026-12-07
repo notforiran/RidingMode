@@ -84,9 +84,9 @@ fun SettingsScreen(
         SectionCard("Audio Input Source") {
             InputSource.entries.forEach { src ->
                 val label = when (src) {
-                    InputSource.AUTO -> "Auto (Bluetooth earbud mic when connected — recommended)"
-                    InputSource.EARBUD_MIC -> "Always prefer Bluetooth earbud mic"
-                    InputSource.PHONE_MIC -> "Phone mic only (manual override — keeps stereo music)"
+                    InputSource.AUTO -> "Auto (Stereo music — BT earbud mic after 'Ride')"
+                    InputSource.EARBUD_MIC -> "Always Bluetooth earbud mic (mono music)"
+                    InputSource.PHONE_MIC -> "Phone mic only (manual override — stereo music)"
                 }
                 Row(
                     Modifier

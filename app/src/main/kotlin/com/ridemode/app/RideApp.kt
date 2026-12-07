@@ -137,21 +137,28 @@ class RideApp : Application() {
         val btMonitor = BluetoothAudioMonitor(this, sink)
         val earcon = EarconPlayer(sink)
         val speechEngine = VoskSpeechEngine(this, sink)
-        val wakeGate = WakeGate(
+        lateinit var wakeGate: WakeGate
+        wakeGate = WakeGate(
             engine = speechEngine,
             earcon = earcon,
             diag = sink,
             scope = appScope,
             onEvent = { ev -> coordinator.onWakeGateEvent(ev) },
             preferredInputProvider = {
-                if (settingsFlow.value.inputSource.shouldUseEarbudMic(btMonitor.isBluetoothHeadsetConnected())) {
+                if (btMonitor.isBluetoothHeadsetConnected()) {
                     btMonitor.findBluetoothInputDevice()
                 } else {
                     null
                 }
             },
-            preferVoiceCommSourceProvider = {
-                settingsFlow.value.inputSource.shouldUseEarbudMic(btMonitor.isBluetoothHeadsetConnected())
+            shouldUseBtScoProvider = {
+                settingsFlow.value.inputSource.shouldUseOnDemandEarbudMic(
+                    earbudsConnected = btMonitor.isBluetoothHeadsetConnected(),
+                    windowOrWakeActive = wakeGate.isBtScoRequestedForSpeech(),
+                )
+            },
+            onSwitchBtRoute = { useEarbud ->
+                btMonitor.applyInputRouting(useEarbud)
             },
             onCaptureClosed = {
                 if (!controller.state.value.isRunning) {
