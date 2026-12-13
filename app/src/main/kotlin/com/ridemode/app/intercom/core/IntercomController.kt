@@ -584,6 +584,19 @@ class IntercomController(
             pendingAssistantRestore = false
             systemBridge.restoreAssistant()
         }
+        if (!isSessionRunning) {
+            if (!visible && _state.value.standbyActive) {
+                standbyBucketJob?.cancel()
+                standbyBucketJob = null
+                _state.update { it.copy(standbyActive = false, visibleRiders = emptyList()) }
+                if (_state.value.mode == IntercomMode.IDLE) {
+                    transport?.stopAdvertising()
+                    transport?.stopDiscovery()
+                }
+            } else if (visible && standbyRequestedByUi && _state.value.mode == IntercomMode.IDLE) {
+                startStandby()
+            }
+        }
     }
 
     fun endSessionWithoutAssistantRestore() {
@@ -908,6 +921,11 @@ class IntercomController(
                 }
             }
             !isSessionRunning && currentMode == IntercomMode.IDLE && isIncomingConnection -> {
+                if (!systemBridge.isActivityVisible()) {
+                    // Android 14/15 forbids starting a microphone FGS from background/locked screen.
+                    transport?.rejectConnection(endpointId)
+                    return
+                }
                 val matched = matchEndpointInfo(endpointInfo)?.pairedPeer
                 if (matched == null) {
                     transport?.rejectConnection(endpointId)

@@ -234,6 +234,12 @@ class ReconnectPolicyTest {
             initCtrl.endSession()
             assertEquals(IntercomMode.IDLE, initCtrl.state.value.mode)
             assertEquals(IntercomMode.IDLE, respCtrl.state.value.mode)
+
+            // Backgrounding pauses standby transport and foregrounding resumes it automatically.
+            respCtrl.onActivityVisibilityChanged(false)
+            assertFalse(respCtrl.state.value.standbyActive)
+            respCtrl.onActivityVisibilityChanged(true)
+            assertTrue(respCtrl.state.value.standbyActive)
         } finally {
             initCtrl.stopStandby()
             respCtrl.stopStandby()
