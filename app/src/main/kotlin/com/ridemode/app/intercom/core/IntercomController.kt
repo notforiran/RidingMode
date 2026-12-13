@@ -372,6 +372,8 @@ class IntercomController(
                 standbyActive = false,
                 visibleRiders = emptyList(),
                 activePeerName = storedPeer.peerName,
+                hasEverConnected = false,
+                sessionStartedAtMonoMs = nowMonoMs(),
                 linkQuality = LinkQuality.UNKNOWN,
                 isMuted = false,
                 peerMuted = false,
@@ -496,6 +498,8 @@ class IntercomController(
                 standbyActive = false,
                 visibleRiders = emptyList(),
                 activePeerName = target.peerName,
+                hasEverConnected = false,
+                sessionStartedAtMonoMs = nowMonoMs(),
                 linkQuality = LinkQuality.UNKNOWN,
                 isMuted = false,
                 peerMuted = false,
@@ -677,6 +681,8 @@ class IntercomController(
             it.copy(
                 mode = IntercomMode.IDLE,
                 activePeerName = null,
+                hasEverConnected = false,
+                sessionStartedAtMonoMs = null,
                 linkQuality = LinkQuality.UNKNOWN,
                 isMuted = false,
                 peerMuted = false,
@@ -952,6 +958,8 @@ class IntercomController(
                         standbyActive = false,
                         visibleRiders = emptyList(),
                         activePeerName = matched.peerName,
+                        hasEverConnected = false,
+                        sessionStartedAtMonoMs = nowMonoMs(),
                         linkQuality = LinkQuality.UNKNOWN,
                         isMuted = false,
                         peerMuted = false,
@@ -1174,10 +1182,11 @@ class IntercomController(
         if (!isSessionRunning || _state.value.pausedForCall) return
         val tone = toneArbiter.evaluate(nowMonoMs()) ?: return
         audioPipeline?.enqueueLocalTone(tone)
-        log.event(
-            if (tone == IntercomTone.CONNECT) DiagCode.INTERCOM_TONE_CONNECT
-            else DiagCode.INTERCOM_TONE_DISCONNECT,
-        )
+        when (tone) {
+            IntercomTone.CONNECT -> log.event(DiagCode.INTERCOM_TONE_CONNECT)
+            IntercomTone.DISCONNECT -> log.event(DiagCode.INTERCOM_TONE_DISCONNECT)
+            IntercomTone.RECONNECT_PULSE -> Unit
+        }
     }
 
     private fun onLinkUpTransition() {
@@ -1186,6 +1195,7 @@ class IntercomController(
         _state.update {
             it.copy(
                 mode = IntercomMode.CONNECTED,
+                hasEverConnected = true,
                 activePeerName = activeReconnectAttempt?.peer?.peerName ?: it.activePeerName,
             )
         }
@@ -1312,6 +1322,18 @@ class IntercomController(
 
             if (isInit) {
                 transport?.startDiscovery()
+                // Gently refresh discovery every 45 s during long separations (e.g. 10+ min rides)
+                // without churning radio or battery.
+                while (isSessionRunning && _state.value.mode == IntercomMode.SEARCHING && activeReconnectAttempt == null) {
+                    delay(45_000L)
+                    if (isSessionRunning && _state.value.mode == IntercomMode.SEARCHING && activeReconnectAttempt == null) {
+                        transport?.stopDiscovery()
+                        delay(150L)
+                        if (isSessionRunning && _state.value.mode == IntercomMode.SEARCHING && activeReconnectAttempt == null) {
+                            transport?.startDiscovery()
+                        }
+                    }
+                }
             } else {
                 var currentBucket = Math.floorDiv(System.currentTimeMillis(), PairingCrypto.RECONNECT_BUCKET_MS)
                 transport?.startAdvertising(PairingCrypto.encodeReconnectEndpointInfo(peer.pairKey))

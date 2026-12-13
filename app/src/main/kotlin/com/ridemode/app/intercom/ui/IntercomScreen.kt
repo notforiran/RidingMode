@@ -1,9 +1,11 @@
 package com.ridemode.app.intercom.ui
 
+import android.os.SystemClock
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -12,10 +14,17 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlinx.coroutines.delay
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -69,6 +78,9 @@ fun IntercomScreen(
     }
 
     LaunchedEffect(preconditions) {
+        if (st.mode == IntercomMode.ERROR && preconditions.firstBlockingError(requireEarbuds = false) == null) {
+            viewModel.clearError()
+        }
         if (preconditions.allPermissionsGranted && preconditions.locationEnabled && preconditions.bluetoothEnabled) {
             viewModel.startStandby()
         }
@@ -105,10 +117,20 @@ fun IntercomScreen(
         )
     }
 
+    val isLinkConnected = st.isSessionActive &&
+        st.mode == IntercomMode.CONNECTED &&
+        !st.pausedForCall &&
+        st.error == null
+    val screenBackground = when {
+        !st.isSessionActive -> RideColors.Background
+        isLinkConnected -> Color(0xFF072315)
+        else -> Color(0xFF280B10)
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(RideColors.Background)
+            .background(screenBackground)
             .systemBarsPadding()
             .imePadding()
             .verticalScroll(rememberScrollState())
@@ -368,57 +390,202 @@ private fun SessionView(
     onEndSession: () -> Unit,
 ) {
     val peer = state.activePeerName ?: "Rider"
+    var showDisconnectConfirm by remember { mutableStateOf(false) }
+    var nowClockMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    var nowMonoMs by remember { mutableStateOf(SystemClock.elapsedRealtime()) }
+    val battery = rememberIntercomBatteryTelemetry()
+
+    LaunchedEffect(state.sessionStartedAtMonoMs) {
+        while (true) {
+            nowClockMs = System.currentTimeMillis()
+            nowMonoMs = SystemClock.elapsedRealtime()
+            delay(1_000L)
+        }
+    }
+
+    if (showDisconnectConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDisconnectConfirm = false },
+            title = { Text("Disconnect Intercom?") },
+            text = { Text("Are you sure you want to disconnect the intercom session with $peer?") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDisconnectConfirm = false
+                        onEndSession()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = RideColors.RedStop, contentColor = Color.White),
+                ) {
+                    Text("Yes, disconnect")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDisconnectConfirm = false }) {
+                    Text("Continue call")
+                }
+            },
+        )
+    }
+
+    val isConnected = state.mode == IntercomMode.CONNECTED && !state.pausedForCall && state.error == null
+    val accentColor = if (isConnected) Color(0xFF22C55E) else Color(0xFFEF4444)
+    val brightText = if (isConnected) Color(0xFF4ADE80) else Color(0xFFF87171)
+    val cardBg = if (isConnected) Color(0xFF0C3320) else Color(0xFF361017)
+
     val statusLine = when {
         state.pausedForCall -> "PAUSED FOR CALL"
         state.mode == IntercomMode.CONNECTED -> "CONNECTED"
-        state.mode == IntercomMode.SEARCHING -> "CONNECTING TO $peer"
-        else -> "STARTING"
+        state.hasEverConnected -> "DISCONNECTED — RECONNECTING..."
+        state.mode == IntercomMode.SEARCHING -> "CONNECTING TO $peer..."
+        else -> "STARTING..."
     }
+
+    val clockText = remember(nowClockMs) {
+        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(nowClockMs))
+    }
+    val elapsedSec = ((nowMonoMs - (state.sessionStartedAtMonoMs ?: nowMonoMs)).coerceAtLeast(0L) / 1000L)
+    val elapsedText = formatDuration(elapsedSec)
+
+    // Top digital clock + Headset & Phone battery row
     Surface(
-        color = RideColors.Surface,
+        color = cardBg,
         shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, if (state.mode == IntercomMode.CONNECTED) RideColors.BlueAccent else RideColors.AmberWait),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f)),
     ) {
         Column(
-            Modifier.fillMaxWidth().padding(18.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                text = statusLine,
-                fontSize = 22.sp,
+                text = clockText,
+                fontSize = 34.sp,
                 fontWeight = FontWeight.ExtraBold,
-                color = if (state.mode == IntercomMode.CONNECTED) RideColors.BlueAccent else RideColors.AmberWait,
+                color = Color.White,
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                BatteryPill(
+                    label = "Headset",
+                    percent = battery.headsetPercent,
+                    accent = brightText,
+                    modifier = Modifier.weight(1f),
+                )
+                BatteryPill(
+                    label = "Phone",
+                    percent = battery.phonePercent,
+                    accent = brightText,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+
+    // Main green/red connection glow card + center Disconnect + session timer below
+    Surface(
+        color = cardBg,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(2.dp, accentColor),
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(12.dp)
+                        .background(brightText, CircleShape),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = statusLine,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = brightText,
+                )
+            }
+
             Text("You: ${state.displayName}", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = RideColors.TextSecondary)
-            Text("Peer: $peer${if (state.peerMuted) " (muted)" else ""}", fontSize = 15.sp, color = RideColors.TextPrimary)
+            Text("Peer: $peer${if (state.peerMuted) " (muted)" else ""}", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
             Text(
-                "Link quality: ${state.linkQuality.label}${state.lastRttMs?.let { " · RTT ${it}ms" } ?: ""}",
+                "Link: ${state.linkQuality.label}${state.lastRttMs?.let { " · RTT ${it}ms" } ?: ""}",
                 fontSize = 13.sp,
                 color = RideColors.TextSecondary,
             )
-            Spacer(Modifier.height(8.dp))
+
+            Spacer(Modifier.height(4.dp))
+
             Button(
                 onClick = onToggleMute,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (state.isMuted) RideColors.AmberWait else RideColors.BlueStart,
                     contentColor = Color.White,
                 ),
-                modifier = Modifier.fillMaxWidth().height(64.dp),
+                modifier = Modifier.fillMaxWidth().height(58.dp),
                 shape = RoundedCornerShape(14.dp),
             ) {
-                Text(if (state.isMuted) "UNMUTE MIC" else "MUTE MIC", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text(if (state.isMuted) "UNMUTE MIC" else "MUTE MIC", fontSize = 17.sp, fontWeight = FontWeight.Bold)
             }
+
             Button(
-                onClick = onEndSession,
-                colors = ButtonDefaults.buttonColors(containerColor = RideColors.RedStop, contentColor = Color.White),
-                modifier = Modifier.fillMaxWidth().height(56.dp),
+                onClick = { showDisconnectConfirm = true },
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626), contentColor = Color.White),
+                modifier = Modifier.fillMaxWidth().height(60.dp),
                 shape = RoundedCornerShape(14.dp),
             ) {
-                Text("End session", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("Disconnect", fontSize = 18.sp, fontWeight = FontWeight.Bold)
             }
+
+            Text(
+                text = "Session time  $elapsedText",
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                color = brightText,
+            )
         }
     }
+}
+
+@Composable
+private fun BatteryPill(
+    label: String,
+    percent: Int?,
+    accent: Color,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = Color(0x33000000),
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.35f)),
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(label, fontSize = 11.sp, color = RideColors.TextSecondary)
+            Text(
+                text = percent?.let { "$it%" } ?: "N/A",
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+            )
+        }
+    }
+}
+
+private fun formatDuration(totalSec: Long): String {
+    val hrs = totalSec / 3600L
+    val mins = (totalSec % 3600L) / 60L
+    val secs = totalSec % 60L
+    return if (hrs > 0L) "%d:%02d:%02d".format(hrs, mins, secs) else "%02d:%02d".format(mins, secs)
 }
 
 @Composable

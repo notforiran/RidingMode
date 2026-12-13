@@ -34,8 +34,14 @@ class ToneArbiterTest {
         // At 14_000 ms (4s elapsed), 500 ms timer evaluates and plays DISCONNECT to match current DOWN state.
         now = 14_000L
         assertEquals(IntercomTone.DISCONNECT, arbiter.evaluate(now))
-        // Repeated evaluation in same state produces no duplicate tone.
+        // Next evaluations before 12s pulse interval produce no duplicate tone.
         now = 14_500L
         assertNull(arbiter.evaluate(now))
+
+        // After 12s disconnected, emits gentle RECONNECT_PULSE, then plays CONNECT immediately on link UP.
+        now = 26_000L
+        assertEquals(IntercomTone.RECONNECT_PULSE, arbiter.evaluate(now))
+        now = 26_500L
+        assertEquals(IntercomTone.CONNECT, arbiter.onLinkState(true))
     }
 }

@@ -51,6 +51,8 @@ data class IntercomState(
     val visibleRiders: List<VisibleRider> = emptyList(),
     val pairedRiders: List<PairedRider> = emptyList(),
     val activePeerName: String? = null,
+    val hasEverConnected: Boolean = false,
+    val sessionStartedAtMonoMs: Long? = null,
     val linkQuality: LinkQuality = LinkQuality.UNKNOWN,
     val isMuted: Boolean = false,
     val peerMuted: Boolean = false,
