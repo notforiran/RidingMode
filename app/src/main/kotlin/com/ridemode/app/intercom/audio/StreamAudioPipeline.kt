@@ -4,11 +4,83 @@ import android.os.SystemClock
 import com.ridemode.app.diagnostics.DiagCode
 import com.ridemode.app.diagnostics.Outcome
 import com.ridemode.app.intercom.diag.IntercomLog
-import java.io.IOException
 import java.io.InputStream
-import java.io.PipedInputStream
-import java.io.PipedOutputStream
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Non-blocking, thread-independent [InputStream] backed by a bounded frame queue.
+ * Avoids [java.io.PipedInputStream]'s 1s polling and "Write end dead" exceptions across
+ * CaptureEngine stop/restart cycles, and drops oldest frames on congestion so voice stays real-time.
+ */
+internal class FrameQueueInputStream(
+    capacityFrames: Int = 30,
+) : InputStream() {
+    private val queue = ArrayBlockingQueue<ByteArray>(capacityFrames)
+    private val closed = AtomicBoolean(false)
+    private var currentChunk: ByteArray? = null
+    private var currentPos: Int = 0
+
+    fun isClosed(): Boolean = closed.get()
+
+    /** Enqueues a frame without blocking; drops oldest queued frame if Nearby temporarily stalls. */
+    fun offerFrame(frameBytes: ByteArray): Boolean {
+        if (closed.get() || frameBytes.isEmpty()) return false
+        while (!queue.offer(frameBytes)) {
+            if (closed.get()) return false
+            queue.poll()
+        }
+        return true
+    }
+
+    override fun read(): Int {
+        val single = ByteArray(1)
+        val n = read(single, 0, 1)
+        return if (n <= 0) -1 else (single[0].toInt() and 0xFF)
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (off < 0 || len < 0 || len > b.size - off) {
+            throw IndexOutOfBoundsException("Invalid read offset/length")
+        }
+        if (len == 0) return 0
+
+        var chunk = currentChunk
+        while (chunk == null || currentPos >= chunk.size) {
+            if (closed.get()) return -1
+            val next = try {
+                queue.take()
+            } catch (_: InterruptedException) {
+                return -1
+            }
+            if (next === EOF_SENTINEL || closed.get()) return -1
+            chunk = next
+            currentChunk = chunk
+            currentPos = 0
+        }
+
+        val available = chunk.size - currentPos
+        val toCopy = minOf(len, available)
+        System.arraycopy(chunk, currentPos, b, off, toCopy)
+        currentPos += toCopy
+        if (currentPos >= chunk.size) {
+            currentChunk = null
+            currentPos = 0
+        }
+        return toCopy
+    }
+
+    override fun close() {
+        if (closed.compareAndSet(false, true)) {
+            queue.clear()
+            queue.offer(EOF_SENTINEL)
+        }
+    }
+
+    private companion object {
+        val EOF_SENTINEL = ByteArray(0)
+    }
+}
 
 /**
  * Owns the live full-duplex audio pipeline (§8):
@@ -39,12 +111,15 @@ class StreamAudioPipeline(
             }
         },
     )
-    private val captureEngine = CaptureEngine(log)
+    private val captureEngine = CaptureEngine(
+        log = log,
+        preferredInputProvider = { routeManager.findConnectedInputDevice() },
+    )
     private val playoutEngine = PlayoutEngine(codec, jitterBuffer)
 
     private val routeLock = Any()
     private val streamLock = Any()
-    private var pipedOut: PipedOutputStream? = null
+    private var txQueueStream: FrameQueueInputStream? = null
     private var rxStream: InputStream? = null
     private var rxThread: Thread? = null
     private val rxRunning = AtomicBoolean(false)
@@ -67,37 +142,58 @@ class StreamAudioPipeline(
         onStreamError: () -> Unit,
     ) {
         stopTxOnly()
-        val pIn = PipedInputStream(65_536)
-        val pOut = PipedOutputStream(pIn)
+        val queueStream = FrameQueueInputStream()
         synchronized(streamLock) {
-            pipedOut = pOut
+            txQueueStream = queueStream
         }
-        sendStream(pIn)
+        sendStream(queueStream)
 
         captureEngine.setMuted(muted)
         if (!pausedForCall) {
-            captureEngine.start(
-                onFrame = { seq, isMuted, pcm ->
-                    if (pausedForCall) return@start
-                    val out = synchronized(streamLock) { pipedOut } ?: return@start
-                    try {
-                        val payload = if (isMuted || pcm == null) ByteArray(0) else codec.encode(pcm)
-                        val bytes = FrameCodec.encode(seq, isMuted, payload)
-                        out.write(bytes)
-                        out.flush()
-                    } catch (_: IOException) {
-                        onStreamError()
-                    }
-                },
-                onError = onStreamError,
-            )
+            startCaptureIntoQueue(onStreamError)
         }
+    }
+
+    /** Reopens only the TX transport stream without tearing down CaptureEngine or the Nearby link. */
+    fun reopenTxStream(
+        sendStream: (InputStream) -> Unit,
+        onStreamError: () -> Unit,
+    ) {
+        val nextQueue = FrameQueueInputStream()
+        val oldQueue = synchronized(streamLock) {
+            val prev = txQueueStream
+            txQueueStream = nextQueue
+            prev
+        }
+        oldQueue?.close()
+        sendStream(nextQueue)
+        if (!pausedForCall) {
+            captureEngine.setMuted(muted)
+            startCaptureIntoQueue(onStreamError)
+        }
+    }
+
+    private fun startCaptureIntoQueue(onStreamError: () -> Unit) {
+        captureEngine.start(
+            onFrame = { seq, isMuted, pcm ->
+                if (pausedForCall) return@start
+                val q = synchronized(streamLock) { txQueueStream } ?: return@start
+                if (q.isClosed()) {
+                    onStreamError()
+                    return@start
+                }
+                val payload = if (isMuted || pcm == null) ByteArray(0) else codec.encode(pcm)
+                val bytes = FrameCodec.encode(seq, isMuted, payload)
+                q.offerFrame(bytes)
+            },
+            onError = onStreamError,
+        )
     }
 
     fun startRxStream(
         input: InputStream,
         onPeerMutedChanged: (Boolean) -> Unit,
-        onStreamError: () -> Unit,
+        onStreamEnded: () -> Unit,
     ) {
         stopRxOnly()
         jitterBuffer.reset()
@@ -116,9 +212,9 @@ class StreamAudioPipeline(
                         jitterBuffer.push(frame)
                     }
                 }
-                if (rxRunning.get()) onStreamError()
+                if (rxRunning.get()) onStreamEnded()
             } catch (_: Exception) {
-                if (rxRunning.get()) onStreamError()
+                if (rxRunning.get()) onStreamEnded()
             }
         }, "IntercomRxStream").apply { start() }
     }
@@ -160,24 +256,10 @@ class StreamAudioPipeline(
             jitterBuffer.reset()
             playoutEngine.start()
         }
-        val hasTx = synchronized(streamLock) { pipedOut != null }
+        val hasTx = synchronized(streamLock) { txQueueStream != null }
         if (hasTx) {
             captureEngine.setMuted(muted)
-            captureEngine.start(
-                onFrame = { seq, isMuted, pcm ->
-                    if (pausedForCall) return@start
-                    val out = synchronized(streamLock) { pipedOut } ?: return@start
-                    try {
-                        val payload = if (isMuted || pcm == null) ByteArray(0) else codec.encode(pcm)
-                        val bytes = FrameCodec.encode(seq, isMuted, payload)
-                        out.write(bytes)
-                        out.flush()
-                    } catch (_: IOException) {
-                        onStreamError()
-                    }
-                },
-                onError = onStreamError,
-            )
+            startCaptureIntoQueue(onStreamError)
         }
         return true
     }
@@ -207,12 +289,12 @@ class StreamAudioPipeline(
 
     private fun stopTxOnly() {
         captureEngine.stop()
-        val out = synchronized(streamLock) {
-            val prev = pipedOut
-            pipedOut = null
+        val q = synchronized(streamLock) {
+            val prev = txQueueStream
+            txQueueStream = null
             prev
         }
-        try { out?.close() } catch (_: Exception) { }
+        q?.close()
     }
 
     private fun stopRxOnly() {

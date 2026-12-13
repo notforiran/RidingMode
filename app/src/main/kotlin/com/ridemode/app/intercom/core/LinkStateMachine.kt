@@ -11,8 +11,8 @@ class LinkStateMachine {
         const val HEARTBEAT_INTERVAL_MS = 500L
         const val PING_INTERVAL_MS = 2_000L
         // Allow enough grace for Nearby P2P_POINT_TO_POINT Bluetooth->Wi-Fi upgrade pauses.
-        const val HB_TIMEOUT_MS = 6_000L
-        const val HANDSHAKE_HB_WAIT_TIMEOUT_MS = 10_000L
+        const val HB_TIMEOUT_MS = 10_000L
+        const val HANDSHAKE_HB_WAIT_TIMEOUT_MS = 15_000L
         const val MIN_HEARTBEATS_FOR_UP = 2
     }
 
@@ -30,6 +30,7 @@ class LinkStateMachine {
     private var handshakeAtMonoMs: Long = 0L
     private var lastHbMonoMs: Long = 0L
 
+    @Synchronized
     fun onTransportConnected() {
         handshakeOk = false
         hbCount = 0
@@ -40,6 +41,7 @@ class LinkStateMachine {
         lastHbMonoMs = 0L
     }
 
+    @Synchronized
     fun onHandshakeVerified(nowMonoMs: Long) {
         if (disconnected || streamError) return
         handshakeOk = true
@@ -48,6 +50,7 @@ class LinkStateMachine {
     }
 
     /** Returns true only on the transition false -> true. */
+    @Synchronized
     fun onHeartbeatReceived(nowMonoMs: Long): Boolean {
         if (disconnected || streamError) return false
         hbCount++
@@ -59,7 +62,16 @@ class LinkStateMachine {
         return false
     }
 
+    /** Refreshes liveness timestamp when Ping/Pong/Mute control frames arrive. */
+    @Synchronized
+    fun onControlTrafficReceived(nowMonoMs: Long) {
+        if (handshakeOk && !disconnected && !streamError) {
+            lastHbMonoMs = nowMonoMs
+        }
+    }
+
     /** Returns true if the link was previously UP and just transitioned DOWN. */
+    @Synchronized
     fun onTransportDisconnected(): Boolean {
         disconnected = true
         val wasUp = isUp
@@ -68,6 +80,7 @@ class LinkStateMachine {
     }
 
     /** Returns true if the link was previously UP and just transitioned DOWN. */
+    @Synchronized
     fun onStreamFailed(): Boolean {
         streamError = true
         val wasUp = isUp
@@ -76,6 +89,7 @@ class LinkStateMachine {
     }
 
     /** Returns true if an active UP link exceeded the 3000 ms HB timeout and transitioned DOWN. */
+    @Synchronized
     fun evaluateTimeout(nowMonoMs: Long): Boolean {
         if (!isUp) return false
         if (nowMonoMs - lastHbMonoMs > HB_TIMEOUT_MS) {
@@ -86,11 +100,13 @@ class LinkStateMachine {
     }
 
     /** Returns true if handshake succeeded but < 2 HBs arrived within the pre-UP grace window. */
+    @Synchronized
     fun isStalledBeforeUp(nowMonoMs: Long): Boolean {
         if (isUp || !handshakeOk || disconnected || streamError) return false
         return (nowMonoMs - handshakeAtMonoMs) > HANDSHAKE_HB_WAIT_TIMEOUT_MS
     }
 
+    @Synchronized
     fun reset() {
         handshakeOk = false
         hbCount = 0

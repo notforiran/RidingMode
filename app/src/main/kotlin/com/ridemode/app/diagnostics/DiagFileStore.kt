@@ -29,9 +29,13 @@ class DiagFileStore(
     }
 
     override fun record(event: DiagEvent) {
+        val isIntercomSignificant = event.subsystem == Subsystem.INTERCOM &&
+            event.code != DiagCode.INTERCOM_PING_RTT &&
+            event.code != DiagCode.INTERCOM_BW_CHANGED
         val shouldFlush = event.subsystem == Subsystem.STATE ||
             event.outcome == Outcome.ERROR ||
-            event.code == DiagCode.STOPPED_BY_SYSTEM
+            event.code == DiagCode.STOPPED_BY_SYSTEM ||
+            isIntercomSignificant
         synchronized(lock) {
             if (lines.size >= maxEvents) lines.removeFirst()
             lines.addLast(DiagLine.encode(event))

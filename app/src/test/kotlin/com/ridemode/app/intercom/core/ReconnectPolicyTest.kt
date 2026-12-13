@@ -249,6 +249,82 @@ class ReconnectPolicyTest {
         }
     }
 
+    @Test
+    fun txStreamFailureDoesNotDropConnectedLinkWhileDeadEndpointSendDoes() {
+        val idInit = "00000000000000000000000000000001"
+        val idResp = "00000000000000000000000000000002"
+        val repoInit = FakePairRepo(idInit, "Alice")
+        val repoResp = FakePairRepo(idResp, "Bob")
+        val pairKey = PairingCrypto.randomBytes(32)
+        repoInit.saveRider(idResp, "Bob", pairKey, 1_000L)
+        repoResp.saveRider(idInit, "Alice", pairKey, 1_000L)
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val initTransport = FakeTransport()
+        val respTransport = FakeTransport()
+        val initCtrl = IntercomController(
+            log = IntercomLog(DiagBuffer()),
+            scope = scope,
+            preconditionsProvider = { grantedPreconditions() },
+            startForegroundService = {},
+            pairStore = repoInit,
+            transport = initTransport,
+            nowMonoMs = { System.nanoTime() / 1_000_000L },
+        )
+        val respCtrl = IntercomController(
+            log = IntercomLog(DiagBuffer()),
+            scope = scope,
+            preconditionsProvider = { grantedPreconditions() },
+            startForegroundService = {},
+            pairStore = repoResp,
+            transport = respTransport,
+            nowMonoMs = { System.nanoTime() / 1_000_000L },
+        )
+        initTransport.onSendBytes = { _, bytes -> respCtrl.onBytesReceived("ep-a", bytes) }
+        respTransport.onSendBytes = { _, bytes -> initCtrl.onBytesReceived("ep-b", bytes) }
+
+        try {
+            initCtrl.startSession()
+            respCtrl.startSession()
+            initCtrl.onServiceForegroundReady()
+            respCtrl.onServiceForegroundReady()
+
+            val searchDeadline = System.currentTimeMillis() + 1_500L
+            while (System.currentTimeMillis() < searchDeadline && respTransport.lastAdvInfo == null) {
+                Thread.sleep(20L)
+            }
+            val respAdv = respTransport.lastAdvInfo!!
+            initCtrl.onEndpointFound("ep-b", respAdv)
+            val authBind = byteArrayOf(7, 8, 9, 10)
+            initCtrl.onConnectionInitiated("ep-b", authBind, false, respAdv)
+            respCtrl.onConnectionInitiated("ep-a", authBind, true, initTransport.lastRequestInfo!!)
+            respCtrl.onConnectionResult("ep-a", true)
+            initCtrl.onConnectionResult("ep-b", true)
+
+            val deadline = System.currentTimeMillis() + 2_500L
+            while (System.currentTimeMillis() < deadline &&
+                (initCtrl.state.value.mode != IntercomMode.CONNECTED ||
+                    respCtrl.state.value.mode != IntercomMode.CONNECTED)
+            ) {
+                Thread.sleep(50L)
+            }
+            assertEquals(IntercomMode.CONNECTED, initCtrl.state.value.mode)
+
+            // Transient TX stream failure must NOT drop the CONNECTED link
+            initCtrl.onTxStreamFailed("ep-b")
+            Thread.sleep(50L)
+            assertEquals(IntercomMode.CONNECTED, initCtrl.state.value.mode)
+
+            // Dead-endpoint send failure transitions cleanly to SEARCHING
+            initCtrl.onSendFailed("ep-b")
+            assertEquals(IntercomMode.SEARCHING, initCtrl.state.value.mode)
+        } finally {
+            initCtrl.endSession()
+            respCtrl.endSession()
+            scope.cancel()
+        }
+    }
+
     private fun grantedPreconditions() = IntercomPreconditions(
         permissions = listOf(IntercomPermissionItem("android.permission.RECORD_AUDIO", "Mic", "", true)),
         locationEnabled = true,

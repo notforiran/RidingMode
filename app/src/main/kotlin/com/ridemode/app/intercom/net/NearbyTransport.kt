@@ -1,6 +1,8 @@
 package com.ridemode.app.intercom.net
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.AdvertisingOptions
@@ -19,6 +21,8 @@ import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
 import com.ridemode.app.intercom.core.LinkQuality
 import java.io.InputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The ONLY class in the codebase that imports `com.google.android.gms.nearby.*` (§2.1, §10).
@@ -28,9 +32,14 @@ class NearbyTransport(context: Context) : IntercomTransport {
     companion object {
         const val SERVICE_ID = "com.ridemode.app.intercom.v1"
         private val STRATEGY = Strategy.P2P_POINT_TO_POINT
+        private const val RETRY_DELAY_MS = 200L
     }
 
     private val client: ConnectionsClient = Nearby.getConnectionsClient(context.applicationContext)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val advGeneration = AtomicInteger(0)
+    private val discGeneration = AtomicInteger(0)
+    private val activeTxStreamPayloads = ConcurrentHashMap<String, Long>()
 
     @Volatile
     private var listener: TransportListener? = null
@@ -49,7 +58,16 @@ class NearbyTransport(context: Context) : IntercomTransport {
             }
         }
 
-        override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) = Unit
+        override fun onPayloadTransferUpdate(endpointId: String, update: PayloadTransferUpdate) {
+            val txId = activeTxStreamPayloads[endpointId] ?: return
+            if (update.payloadId == txId &&
+                (update.status == PayloadTransferUpdate.Status.FAILURE ||
+                    update.status == PayloadTransferUpdate.Status.CANCELED)
+            ) {
+                activeTxStreamPayloads.remove(endpointId, txId)
+                listener?.onTxStreamFailed(endpointId)
+            }
+        }
     }
 
     private val connectionLifecycleCallback = object : ConnectionLifecycleCallback() {
@@ -69,6 +87,7 @@ class NearbyTransport(context: Context) : IntercomTransport {
         }
 
         override fun onDisconnected(endpointId: String) {
+            activeTxStreamPayloads.remove(endpointId)
             listener?.onDisconnected(endpointId)
         }
 
@@ -98,36 +117,98 @@ class NearbyTransport(context: Context) : IntercomTransport {
     }
 
     override fun startAdvertising(endpointInfo: ByteArray, onResult: (Boolean) -> Unit) {
+        val gen = advGeneration.incrementAndGet()
+        val infoCopy = endpointInfo.copyOf()
         client.stopAdvertising()
+        mainHandler.postDelayed({
+            if (advGeneration.get() == gen) {
+                attemptStartAdvertising(infoCopy, gen, retriesLeft = 2, onResult = onResult)
+            }
+        }, 60L)
+    }
+
+    private fun attemptStartAdvertising(
+        endpointInfo: ByteArray,
+        gen: Int,
+        retriesLeft: Int,
+        onResult: (Boolean) -> Unit,
+    ) {
+        if (advGeneration.get() != gen) return
         val options = AdvertisingOptions.Builder()
             .setStrategy(STRATEGY)
             .build()
         client.startAdvertising(endpointInfo, SERVICE_ID, connectionLifecycleCallback, options)
-            .addOnSuccessListener { onResult(true) }
+            .addOnSuccessListener {
+                if (advGeneration.get() == gen) onResult(true)
+            }
             .addOnFailureListener { err ->
-                val alreadyActive = (err as? ApiException)?.statusCode == ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING
-                onResult(alreadyActive)
+                if (advGeneration.get() != gen) return@addOnFailureListener
+                val code = (err as? ApiException)?.statusCode
+                val shouldRetry = retriesLeft > 0 && (
+                    code == ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING ||
+                        code == ConnectionsStatusCodes.STATUS_OUT_OF_ORDER_API_CALL ||
+                        code == ConnectionsStatusCodes.STATUS_RADIO_ERROR
+                    )
+                if (shouldRetry) {
+                    client.stopAdvertising()
+                    mainHandler.postDelayed({
+                        attemptStartAdvertising(endpointInfo, gen, retriesLeft - 1, onResult)
+                    }, RETRY_DELAY_MS)
+                } else {
+                    onResult(code == ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING)
+                }
             }
     }
 
     override fun stopAdvertising() {
+        advGeneration.incrementAndGet()
         client.stopAdvertising()
     }
 
     override fun startDiscovery(onResult: (Boolean) -> Unit) {
+        val gen = discGeneration.incrementAndGet()
         client.stopDiscovery()
+        mainHandler.postDelayed({
+            if (discGeneration.get() == gen) {
+                attemptStartDiscovery(gen, retriesLeft = 2, onResult = onResult)
+            }
+        }, 60L)
+    }
+
+    private fun attemptStartDiscovery(
+        gen: Int,
+        retriesLeft: Int,
+        onResult: (Boolean) -> Unit,
+    ) {
+        if (discGeneration.get() != gen) return
         val options = DiscoveryOptions.Builder()
             .setStrategy(STRATEGY)
             .build()
         client.startDiscovery(SERVICE_ID, discoveryCallback, options)
-            .addOnSuccessListener { onResult(true) }
+            .addOnSuccessListener {
+                if (discGeneration.get() == gen) onResult(true)
+            }
             .addOnFailureListener { err ->
-                val alreadyActive = (err as? ApiException)?.statusCode == ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING
-                onResult(alreadyActive)
+                if (discGeneration.get() != gen) return@addOnFailureListener
+                val code = (err as? ApiException)?.statusCode
+                val shouldRetry = retriesLeft > 0 && (
+                    code == ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING ||
+                        code == ConnectionsStatusCodes.STATUS_OUT_OF_ORDER_API_CALL ||
+                        code == ConnectionsStatusCodes.STATUS_RADIO_ERROR
+                    )
+                if (shouldRetry) {
+                    client.stopDiscovery()
+                    mainHandler.postDelayed({
+                        attemptStartDiscovery(gen, retriesLeft - 1, onResult)
+                    }, RETRY_DELAY_MS)
+                } else {
+                    onResult(code == ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING)
+                }
             }
     }
 
     override fun stopDiscovery() {
+        discGeneration.incrementAndGet()
         client.stopDiscovery()
     }
 
@@ -150,10 +231,14 @@ class NearbyTransport(context: Context) : IntercomTransport {
     }
 
     override fun disconnectFromEndpoint(endpointId: String) {
+        activeTxStreamPayloads.remove(endpointId)
         client.disconnectFromEndpoint(endpointId)
     }
 
     override fun stopAllEndpoints() {
+        advGeneration.incrementAndGet()
+        discGeneration.incrementAndGet()
+        activeTxStreamPayloads.clear()
         client.stopAdvertising()
         client.stopDiscovery()
         client.stopAllEndpoints()
@@ -161,9 +246,23 @@ class NearbyTransport(context: Context) : IntercomTransport {
 
     override fun sendBytes(endpointId: String, bytes: ByteArray) {
         client.sendPayload(endpointId, Payload.fromBytes(bytes))
+            .addOnFailureListener { err ->
+                val code = (err as? ApiException)?.statusCode
+                if (code == ConnectionsStatusCodes.STATUS_ENDPOINT_UNKNOWN) {
+                    listener?.onSendFailed(endpointId)
+                }
+            }
     }
 
     override fun sendStream(endpointId: String, stream: InputStream) {
-        client.sendPayload(endpointId, Payload.fromStream(stream))
+        val payload = Payload.fromStream(stream)
+        val payloadId = payload.id
+        activeTxStreamPayloads[endpointId] = payloadId
+        client.sendPayload(endpointId, payload)
+            .addOnFailureListener {
+                if (activeTxStreamPayloads.remove(endpointId, payloadId)) {
+                    listener?.onTxStreamFailed(endpointId)
+                }
+            }
     }
 }

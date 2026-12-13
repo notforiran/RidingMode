@@ -1,6 +1,7 @@
 package com.ridemode.app.intercom.audio
 
 import android.annotation.SuppressLint
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -19,6 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class CaptureEngine(
     private val log: IntercomLog,
+    private val preferredInputProvider: () -> AudioDeviceInfo? = { null },
 ) {
     private val running = AtomicBoolean(false)
     @Volatile private var muted = false
@@ -56,6 +58,41 @@ class CaptureEngine(
         onFrame: (seq: Long, muted: Boolean, pcm: ShortArray?) -> Unit,
         onError: () -> Unit,
     ) {
+        var seq = 0L
+        var consecutiveFailures = 0
+        val maxRetries = 5
+
+        while (running.get()) {
+            val outcome = runSingleCaptureAttempt(
+                startSeq = seq,
+                onFrame = { nextSeq, isMuted, pcm ->
+                    seq = nextSeq + 1
+                    consecutiveFailures = 0
+                    onFrame(nextSeq, isMuted, pcm)
+                },
+            )
+            if (!running.get() || outcome) return
+
+            consecutiveFailures++
+            if (consecutiveFailures > maxRetries) {
+                log.event(DiagCode.INTERCOM_ERROR, Outcome.ERROR)
+                running.set(false)
+                onError()
+                return
+            }
+            try {
+                Thread.sleep(250L)
+            } catch (_: InterruptedException) {
+                if (!running.get()) return
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun runSingleCaptureAttempt(
+        startSeq: Long,
+        onFrame: (seq: Long, muted: Boolean, pcm: ShortArray?) -> Unit,
+    ): Boolean {
         val sampleRate = ConcentusOpusCodec.SAMPLE_RATE
         val frameSamples = ConcentusOpusCodec.FRAME_SAMPLES
         val minBytes = AudioRecord.getMinBufferSize(
@@ -63,11 +100,7 @@ class CaptureEngine(
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
         )
-        if (minBytes <= 0) {
-            running.set(false)
-            onError()
-            return
-        }
+        if (minBytes <= 0) return false
         val bufBytes = maxOf(minBytes, frameSamples * 2 * 4)
         val record = try {
             AudioRecord(
@@ -76,17 +109,18 @@ class CaptureEngine(
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
                 bufBytes,
-            )
+            ).also { rec ->
+                val target = preferredInputProvider()
+                if (target != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+                    rec.preferredDevice = target
+                }
+            }
         } catch (_: Exception) {
-            running.set(false)
-            onError()
-            return
+            return false
         }
         if (record.state != AudioRecord.STATE_INITIALIZED) {
             record.release()
-            running.set(false)
-            onError()
-            return
+            return false
         }
 
         val aec = if (AcousticEchoCanceler.isAvailable()) {
@@ -110,17 +144,15 @@ class CaptureEngine(
             ShortArray(((frameSamples.toLong() * actualRate) / sampleRate).toInt().coerceAtLeast(frameSamples))
         }
 
-        var seq = 0L
-        try {
+        var seq = startSeq
+        return try {
             record.startRecording()
             while (running.get()) {
                 var offset = 0
                 while (offset < readBuf.size && running.get()) {
                     val n = record.read(readBuf, offset, readBuf.size - offset)
                     if (n < 0) {
-                        log.event(DiagCode.INTERCOM_ERROR, Outcome.ERROR)
-                        onError()
-                        return
+                        return false
                     }
                     offset += n
                 }
@@ -137,8 +169,9 @@ class CaptureEngine(
                     onFrame(seq++, false, pcm16k)
                 }
             }
+            true
         } catch (_: Exception) {
-            if (running.get()) onError()
+            !running.get()
         } finally {
             try { aec?.release() } catch (_: Exception) { }
             try { ns?.release() } catch (_: Exception) { }

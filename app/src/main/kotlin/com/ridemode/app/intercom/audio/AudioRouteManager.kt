@@ -41,6 +41,7 @@ class AudioRouteManager(
     private var focusRequest: AudioFocusRequest? = null
     private var deviceCallback: AudioDeviceCallback? = null
     private var activeHeadset: AudioDeviceInfo? = null
+    private var pendingLostRunnable: Runnable? = null
 
     fun hasBluetoothConnect(): Boolean =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -64,15 +65,36 @@ class AudioRouteManager(
         }
     }
 
+    fun findConnectedInputDevice(): AudioDeviceInfo? {
+        if (!hasBluetoothConnect()) return null
+        return audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull {
+            isBtCommType(it.type)
+        }
+    }
+
     fun startWatchingHeadset(onLost: () -> Unit, onReturned: () -> Unit) {
         stopWatchingHeadset()
         val cb = object : AudioDeviceCallback() {
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
-                if (findConnectedHeadset() != null) onReturned()
+                if (findConnectedHeadset() != null) {
+                    pendingLostRunnable?.let { mainHandler.removeCallbacks(it) }
+                    pendingLostRunnable = null
+                    onReturned()
+                }
             }
 
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
-                if (findConnectedHeadset() == null) onLost()
+                if (findConnectedHeadset() == null && pendingLostRunnable == null) {
+                    val runnable = Runnable {
+                        pendingLostRunnable = null
+                        if (findConnectedHeadset() == null) {
+                            onLost()
+                        }
+                    }
+                    pendingLostRunnable = runnable
+                    // Debounce brief BT A2DP <-> SCO profile transitions on Samsung One UI.
+                    mainHandler.postDelayed(runnable, 600L)
+                }
             }
         }
         deviceCallback = cb
@@ -80,6 +102,8 @@ class AudioRouteManager(
     }
 
     fun stopWatchingHeadset() {
+        pendingLostRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingLostRunnable = null
         deviceCallback?.let {
             try {
                 audioManager.unregisterAudioDeviceCallback(it)
@@ -146,12 +170,22 @@ class AudioRouteManager(
         return false
     }
 
+    private fun isBtCommType(type: Int): Boolean =
+        type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun isSameBtCommDevice(current: AudioDeviceInfo?, target: AudioDeviceInfo): Boolean {
+        if (current == null) return false
+        return current.id == target.id || (isBtCommType(current.type) && isBtCommType(target.type))
+    }
+
     @RequiresApi(Build.VERSION_CODES.S)
     private fun trySetCommunicationDeviceApi31(device: AudioDeviceInfo): Boolean {
-        if (audioManager.communicationDevice?.id == device.id) return true
+        if (isSameBtCommDevice(audioManager.communicationDevice, device)) return true
         val latch = CountDownLatch(1)
         val listener = AudioManager.OnCommunicationDeviceChangedListener { dev ->
-            if (dev != null && dev.id == device.id) {
+            if (isSameBtCommDevice(dev, device)) {
                 latch.countDown()
             }
         }
@@ -159,8 +193,9 @@ class AudioRouteManager(
             audioManager.addOnCommunicationDeviceChangedListener(listenerExecutor, listener)
             val requested = audioManager.setCommunicationDevice(device)
             if (!requested) return false
-            if (audioManager.communicationDevice?.id == device.id) return true
-            latch.await(4_000L, TimeUnit.MILLISECONDS)
+            if (isSameBtCommDevice(audioManager.communicationDevice, device)) return true
+            latch.await(2_500L, TimeUnit.MILLISECONDS)
+            isSameBtCommDevice(audioManager.communicationDevice, device)
         } catch (_: Exception) {
             false
         } finally {

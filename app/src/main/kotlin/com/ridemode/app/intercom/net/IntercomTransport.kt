@@ -17,6 +17,8 @@ interface TransportListener {
     fun onBandwidthChanged(endpointId: String, quality: LinkQuality)
     fun onBytesReceived(endpointId: String, bytes: ByteArray)
     fun onStreamReceived(endpointId: String, stream: InputStream)
+    fun onTxStreamFailed(endpointId: String) {}
+    fun onSendFailed(endpointId: String) {}
 }
 
 interface IntercomTransport {

@@ -82,11 +82,13 @@ class IntercomController(
     private var heartbeatJob: Job? = null
     private var toneArbiterJob: Job? = null
     private var delayedStopJob: Job? = null
+    private var txRecoveryJob: Job? = null
 
     private var pendingHostPassword: CharArray? = null
     private val peerLockouts = ConcurrentHashMap<String, LockoutRecord>()
     private val hostAttempts = ConcurrentHashMap<String, HostPairAttempt>()
     private val pendingRxStreams = ConcurrentHashMap<String, InputStream>()
+    private val supersededEndpointIds = ConcurrentHashMap.newKeySet<String>()
     private var joinerAttempt: JoinerPairAttempt? = null
 
     @Volatile private var standbyRequestedByUi: Boolean = false
@@ -344,6 +346,9 @@ class IntercomController(
         standbyBucketJob = null
         cancelAllPairingState()
         clearPendingRxStreams()
+        supersededEndpointIds.clear()
+        transport?.stopDiscovery()
+        transport?.stopAdvertising()
 
         pendingAssistantRestore = false
         musicWasPlayingBeforeSession = systemBridge.isMusicPlaying()
@@ -475,6 +480,9 @@ class IntercomController(
         standbyBucketJob = null
         cancelAllPairingState()
         clearPendingRxStreams()
+        supersededEndpointIds.clear()
+        transport?.stopDiscovery()
+        transport?.stopAdvertising()
         transport?.stopAllEndpoints()
 
         pendingAssistantRestore = false
@@ -524,6 +532,19 @@ class IntercomController(
             }
             if (!isSessionRunning) return@launch
 
+            systemBridge.startCallObserver { callState ->
+                onPhoneCallStateChanged(callState)
+            }
+            audioPipeline?.routeManager?.startWatchingHeadset(
+                onLost = { onHeadsetDisconnectedDuringSession() },
+                onReturned = { onHeadsetReconnectedDuringSession() },
+            )
+            startToneArbiterLoop()
+            // Kick off reconnect search immediately instead of waiting for BT SCO acquisition.
+            if (activeReconnectAttempt == null && activeEndpointId == null) {
+                scheduleReconnectSearch(immediate = true)
+            }
+
             val ready = audioPipeline?.ensurePlayoutReady() ?: true
             if (!isSessionRunning) {
                 audioPipeline?.stopAll()
@@ -533,18 +554,6 @@ class IntercomController(
                 endSession(restoreAssistant = false)
                 reportError(IntercomErrorReason.AUDIO_ROUTE_FAILED)
                 return@launch
-            }
-            systemBridge.startCallObserver { callState ->
-                onPhoneCallStateChanged(callState)
-            }
-            audioPipeline?.routeManager?.startWatchingHeadset(
-                onLost = { onHeadsetDisconnectedDuringSession() },
-                onReturned = { onHeadsetReconnectedDuringSession() },
-            )
-            startToneArbiterLoop()
-            // Only kick off blind reconnect search if we don't already have an endpoint connection in progress.
-            if (activeReconnectAttempt == null && activeEndpointId == null) {
-                scheduleReconnectSearch(immediate = true)
             }
         }
     }
@@ -571,6 +580,8 @@ class IntercomController(
                             } ?: true
                             if (!ok && isSessionRunning) {
                                 _state.update { it.copy(error = IntercomErrorReason.EARBUDS_NOT_CONNECTED) }
+                            } else if (ok && linkStateMachine.handshakeOk) {
+                                activeEndpointId?.let { ep -> scheduleTxStreamRecovery(ep) }
                             }
                         }
                     }
@@ -619,17 +630,30 @@ class IntercomController(
             val ok = audioPipeline?.resumeAfterCall { onAudioStreamFailure() } ?: true
             if (ok) {
                 _state.update { it.copy(error = null) }
+                if (linkStateMachine.handshakeOk) {
+                    activeEndpointId?.let { ep -> scheduleTxStreamRecovery(ep) }
+                }
             }
         }
     }
 
     private fun onAudioStreamFailure() {
         val ep = activeEndpointId ?: return
-        if (isSessionRunning && activeEndpointId == ep) {
-            if (linkStateMachine.onStreamFailed()) {
-                onLinkLostTransition()
-            }
-            handleSessionLinkDown()
+        if (isSessionRunning && activeEndpointId == ep && !_state.value.pausedForCall) {
+            scheduleTxStreamRecovery(ep)
+        }
+    }
+
+    private fun scheduleTxStreamRecovery(endpointId: String) {
+        if (!isSessionRunning || activeEndpointId != endpointId || _state.value.pausedForCall) return
+        txRecoveryJob?.cancel()
+        txRecoveryJob = scope.launch(Dispatchers.IO) {
+            delay(400L)
+            if (!isSessionRunning || activeEndpointId != endpointId || _state.value.pausedForCall) return@launch
+            audioPipeline?.reopenTxStream(
+                sendStream = { input -> transport?.sendStream(endpointId, input) },
+                onStreamError = { scheduleTxStreamRecovery(endpointId) },
+            )
         }
     }
 
@@ -662,6 +686,9 @@ class IntercomController(
         heartbeatJob = null
         toneArbiterJob?.cancel()
         toneArbiterJob = null
+        txRecoveryJob?.cancel()
+        txRecoveryJob = null
+        supersededEndpointIds.clear()
 
         systemBridge.stopCallObserver()
         audioPipeline?.routeManager?.stopWatchingHeadset()
@@ -808,7 +835,9 @@ class IntercomController(
                 PairingCrypto.wipe(matchedPeer.pairKey)
                 return
             }
-            if (!PairingCrypto.isInitiator(pairStore?.deviceIdHex().orEmpty(), matchedPeer.peerIdHex)) {
+            val isStdInitiator = PairingCrypto.isInitiator(pairStore?.deviceIdHex().orEmpty(), matchedPeer.peerIdHex)
+            val allowInitialStandbyRetry = !st.hasEverConnected && match.isStandbyPayload
+            if (!isStdInitiator && !allowInitialStandbyRetry) {
                 PairingCrypto.wipe(matchedPeer.pairKey)
                 return
             }
@@ -900,6 +929,7 @@ class IntercomController(
                             return
                         }
                         if (existing.endpointId != endpointId) {
+                            supersededEndpointIds.add(existing.endpointId)
                             transport?.disconnectFromEndpoint(existing.endpointId)
                         }
                     }
@@ -1035,6 +1065,7 @@ class IntercomController(
             return
         }
 
+        if (supersededEndpointIds.remove(endpointId)) return
         val rec = activeReconnectAttempt
         if (isSessionRunning && rec != null && rec.endpointId == endpointId) {
             if (!success) {
@@ -1074,6 +1105,7 @@ class IntercomController(
             return
         }
 
+        if (supersededEndpointIds.remove(endpointId)) return
         if (isSessionRunning && (activeEndpointId == endpointId || activeReconnectAttempt?.endpointId == endpointId)) {
             if (linkStateMachine.onTransportDisconnected()) {
                 onLinkLostTransition()
@@ -1122,12 +1154,14 @@ class IntercomController(
             }
             is ControlMessage.Ping -> {
                 if (isSessionRunning && endpointId == activeEndpointId) {
+                    linkStateMachine.onControlTrafficReceived(nowMonoMs())
                     val pong = ControlMessage.Pong(msg.seq, msg.sentMonoMs)
                     transport?.sendBytes(endpointId, ControlProtocol.encode(pong))
                 }
             }
             is ControlMessage.Pong -> {
                 if (isSessionRunning && endpointId == activeEndpointId) {
+                    linkStateMachine.onControlTrafficReceived(nowMonoMs())
                     val rtt = (nowMonoMs() - msg.echoMonoMs).coerceAtLeast(0L)
                     _state.update { it.copy(lastRttMs = rtt) }
                     log.event(DiagCode.INTERCOM_PING_RTT, Outcome.OK, rtt)
@@ -1135,6 +1169,7 @@ class IntercomController(
             }
             is ControlMessage.MuteState -> {
                 if (isSessionRunning && endpointId == activeEndpointId) {
+                    linkStateMachine.onControlTrafficReceived(nowMonoMs())
                     _state.update { it.copy(peerMuted = msg.muted) }
                 }
             }
@@ -1166,15 +1201,26 @@ class IntercomController(
         audioPipeline?.startRxStream(
             input = stream,
             onPeerMutedChanged = { muted -> _state.update { it.copy(peerMuted = muted) } },
-            onStreamError = {
-                if (isSessionRunning && endpointId == activeEndpointId) {
-                    if (linkStateMachine.onStreamFailed()) {
-                        onLinkLostTransition()
-                    }
-                    handleSessionLinkDown()
-                }
+            onStreamEnded = {
+                // Transient stream EOF during Wi-Fi upgrade or remote TX restart must NOT tear down the link;
+                // peer will reopen TX stream or Heartbeat timeout / onDisconnected will detect real link loss.
             },
         )
+    }
+
+    override fun onTxStreamFailed(endpointId: String) {
+        if (isSessionRunning && activeEndpointId == endpointId && !_state.value.pausedForCall) {
+            scheduleTxStreamRecovery(endpointId)
+        }
+    }
+
+    override fun onSendFailed(endpointId: String) {
+        if (isSessionRunning && (activeEndpointId == endpointId || activeReconnectAttempt?.endpointId == endpointId)) {
+            if (linkStateMachine.onTransportDisconnected()) {
+                onLinkLostTransition()
+            }
+            handleSessionLinkDown()
+        }
     }
 
     // ---- Session Supervision & Audio Helpers ----
@@ -1234,8 +1280,8 @@ class IntercomController(
         supervisionJob?.cancel()
         heartbeatJob?.cancel()
 
-        // Start Heartbeat/Ping loop immediately on IO/scope so link goes UP smoothly.
-        heartbeatJob = scope.launch {
+        // Start Heartbeat/Ping loop immediately on IO so link goes UP smoothly.
+        heartbeatJob = scope.launch(Dispatchers.IO) {
             var hbSeq = 0
             var pingSeq = 0
             var lastPingAt = nowMonoMs()
@@ -1268,14 +1314,7 @@ class IntercomController(
             audioPipeline?.setMuted(_state.value.isMuted)
             audioPipeline?.startTxStream(
                 sendStream = { input -> transport?.sendStream(endpointId, input) },
-                onStreamError = {
-                    if (isSessionRunning && activeEndpointId == endpointId) {
-                        if (linkStateMachine.onStreamFailed()) {
-                            onLinkLostTransition()
-                        }
-                        handleSessionLinkDown()
-                    }
-                },
+                onStreamError = { scheduleTxStreamRecovery(endpointId) },
             )
         }
     }
@@ -1288,6 +1327,9 @@ class IntercomController(
         supervisionJob = null
         heartbeatJob?.cancel()
         heartbeatJob = null
+        txRecoveryJob?.cancel()
+        txRecoveryJob = null
+        supersededEndpointIds.clear()
         clearPendingRxStreams()
         activeEndpointId = null
         activeReconnectAttempt = null
@@ -1311,7 +1353,7 @@ class IntercomController(
     private fun startReconnectAuthWatchdog(endpointId: String) {
         reconnectAuthTimeoutJob?.cancel()
         reconnectAuthTimeoutJob = scope.launch {
-            delay(12_000L)
+            delay(8_000L)
             if (isSessionRunning && !linkStateMachine.handshakeOk && activeReconnectAttempt?.endpointId == endpointId) {
                 log.event(DiagCode.INTERCOM_RECONNECT_ATTEMPT, Outcome.REJECTED)
                 handleSessionLinkDown()
@@ -1330,7 +1372,7 @@ class IntercomController(
                 delay(backoffMs)
             } else {
                 // Brief yield after stopAllEndpoints() if restarting.
-                delay(80L)
+                delay(150L)
             }
             if (!isSessionRunning || (activeEndpointId != null && linkStateMachine.handshakeOk)) return@launch
 
@@ -1339,31 +1381,39 @@ class IntercomController(
             val isInit = PairingCrypto.isInitiator(store.deviceIdHex(), peer.peerIdHex)
 
             if (isInit) {
-                transport?.startDiscovery()
-                // Gently refresh discovery every 45 s during long separations (e.g. 10+ min rides)
-                // without churning radio or battery.
+                var discOk = true
+                transport?.startDiscovery { ok -> discOk = ok }
+                // Refresh discovery every 10 s (or retry in 1.2 s on failure) while searching,
+                // avoiding 45 s blind stalls when endpoints or radios settle out of sync.
                 while (isSessionRunning && _state.value.mode == IntercomMode.SEARCHING && activeReconnectAttempt == null) {
-                    delay(45_000L)
+                    delay(if (discOk) 10_000L else 1_200L)
                     if (isSessionRunning && _state.value.mode == IntercomMode.SEARCHING && activeReconnectAttempt == null) {
-                        transport?.stopDiscovery()
-                        delay(150L)
-                        if (isSessionRunning && _state.value.mode == IntercomMode.SEARCHING && activeReconnectAttempt == null) {
-                            transport?.startDiscovery()
-                        }
+                        discOk = true
+                        transport?.startDiscovery { ok -> discOk = ok }
                     }
                 }
             } else {
+                var advOk = true
+                var discOk = true
                 var currentBucket = Math.floorDiv(System.currentTimeMillis(), PairingCrypto.RECONNECT_BUCKET_MS)
-                transport?.startAdvertising(PairingCrypto.encodeReconnectEndpointInfo(peer.pairKey))
+                transport?.startAdvertising(PairingCrypto.encodeReconnectEndpointInfo(peer.pairKey)) { ok -> advOk = ok }
+                val needStandbyDiscovery = !_state.value.hasEverConnected
+                if (needStandbyDiscovery) {
+                    transport?.startDiscovery { ok -> discOk = ok }
+                }
                 while (isSessionRunning && _state.value.mode == IntercomMode.SEARCHING && activeReconnectAttempt == null) {
-                    delay(60_000L)
+                    val waitMs = if (!advOk || (needStandbyDiscovery && !discOk)) 1_200L else if (needStandbyDiscovery) 10_000L else 30_000L
+                    delay(waitMs)
+                    if (!isSessionRunning || activeReconnectAttempt != null || _state.value.mode != IntercomMode.SEARCHING) break
                     val nextBucket = Math.floorDiv(System.currentTimeMillis(), PairingCrypto.RECONNECT_BUCKET_MS)
-                    if (nextBucket != currentBucket && activeReconnectAttempt == null &&
-                        _state.value.mode == IntercomMode.SEARCHING
-                    ) {
+                    if (!advOk || nextBucket != currentBucket) {
                         currentBucket = nextBucket
-                        transport?.stopAdvertising()
-                        transport?.startAdvertising(PairingCrypto.encodeReconnectEndpointInfo(peer.pairKey))
+                        advOk = true
+                        transport?.startAdvertising(PairingCrypto.encodeReconnectEndpointInfo(peer.pairKey)) { ok -> advOk = ok }
+                    }
+                    if (!_state.value.hasEverConnected) {
+                        discOk = true
+                        transport?.startDiscovery { ok -> discOk = ok }
                     }
                 }
             }
@@ -1399,6 +1449,7 @@ class IntercomController(
         val displayName: String,
         val acceptingNewPairs: Boolean,
         val pairedPeer: StoredPairedRider?,
+        val isStandbyPayload: Boolean = false,
     )
 
     private fun matchEndpointInfo(endpointInfo: ByteArray): EndpointMatch? {
@@ -1409,6 +1460,7 @@ class IntercomController(
                     displayName = decoded.displayName,
                     acceptingNewPairs = decoded.acceptingNewPairs,
                     pairedPeer = peer,
+                    isStandbyPayload = true,
                 )
             }
             is EndpointAdvertisingPayload.Visible -> EndpointMatch(

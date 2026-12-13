@@ -30,11 +30,13 @@ class IntercomService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observerStarted = false
     private var foregroundStarted = false
+    private var latestStartId = -1
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         val app = application as? RideApp ?: run {
             stopSelf()
             return START_NOT_STICKY
@@ -60,7 +62,7 @@ class IntercomService : Service() {
                     if (st.isSessionActive) {
                         nm.notify(NOTIFICATION_ID, buildNotification(st))
                     } else if (foregroundStarted) {
-                        shutdownForeground()
+                        shutdownForeground(controller.state.value.isSessionActive)
                     }
                 }
             }
@@ -91,11 +93,16 @@ class IntercomService : Service() {
         super.onDestroy()
     }
 
-    private fun shutdownForeground() {
+    private fun shutdownForeground(sessionActiveNow: Boolean) {
+        if (sessionActiveNow) return
         foregroundStarted = false
         releaseWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        if (latestStartId >= 0) {
+            stopSelf(latestStartId)
+        } else {
+            stopSelf()
+        }
     }
 
     private fun acquireWakeLock() {

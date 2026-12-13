@@ -236,6 +236,7 @@ class RideApp : Application() {
             override fun isAssistantActive(): Boolean = controller.state.value.isRunning
 
             override fun stopAssistant() {
+                coordinator.requestSilentShutdown()
                 controller.dispatch(RideEvent.StopRequested(StopReason.USER_UI))
             }
 

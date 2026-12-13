@@ -141,8 +141,15 @@ class RideCoordinator(
         }
     }
 
+    @Volatile private var skipNextShutdownGoodbye = false
+
+    fun requestSilentShutdown() {
+        skipNextShutdownGoodbye = true
+    }
+
     fun startSession() {
         shuttingDown = false
+        skipNextShutdownGoodbye = false
         pendingOp = null
         callAudioSessionActive = false
         wasMusicPlayingBeforeCall = false
@@ -232,7 +239,8 @@ class RideCoordinator(
         wakeGate.stopListening()
         phoneMonitor.stop()
 
-        if (controller.state.value is RideState.Fault) {
+        if (controller.state.value is RideState.Fault || skipNextShutdownGoodbye) {
+            skipNextShutdownGoodbye = false
             btMonitor.stop()
             speaker.stopAll()
             controller.dispatch(RideEvent.ShutdownComplete)
