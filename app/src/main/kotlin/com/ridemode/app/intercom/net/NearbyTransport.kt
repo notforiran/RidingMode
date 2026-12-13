@@ -1,6 +1,7 @@
 package com.ridemode.app.intercom.net
 
 import android.content.Context
+import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.AdvertisingOptions
 import com.google.android.gms.nearby.connection.BandwidthInfo
@@ -8,6 +9,7 @@ import com.google.android.gms.nearby.connection.ConnectionInfo
 import com.google.android.gms.nearby.connection.ConnectionLifecycleCallback
 import com.google.android.gms.nearby.connection.ConnectionResolution
 import com.google.android.gms.nearby.connection.ConnectionsClient
+import com.google.android.gms.nearby.connection.ConnectionsStatusCodes
 import com.google.android.gms.nearby.connection.DiscoveredEndpointInfo
 import com.google.android.gms.nearby.connection.DiscoveryOptions
 import com.google.android.gms.nearby.connection.EndpointDiscoveryCallback
@@ -96,12 +98,16 @@ class NearbyTransport(context: Context) : IntercomTransport {
     }
 
     override fun startAdvertising(endpointInfo: ByteArray, onResult: (Boolean) -> Unit) {
+        client.stopAdvertising()
         val options = AdvertisingOptions.Builder()
             .setStrategy(STRATEGY)
             .build()
         client.startAdvertising(endpointInfo, SERVICE_ID, connectionLifecycleCallback, options)
             .addOnSuccessListener { onResult(true) }
-            .addOnFailureListener { onResult(false) }
+            .addOnFailureListener { err ->
+                val alreadyActive = (err as? ApiException)?.statusCode == ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING
+                onResult(alreadyActive)
+            }
     }
 
     override fun stopAdvertising() {
@@ -109,12 +115,16 @@ class NearbyTransport(context: Context) : IntercomTransport {
     }
 
     override fun startDiscovery(onResult: (Boolean) -> Unit) {
+        client.stopDiscovery()
         val options = DiscoveryOptions.Builder()
             .setStrategy(STRATEGY)
             .build()
         client.startDiscovery(SERVICE_ID, discoveryCallback, options)
             .addOnSuccessListener { onResult(true) }
-            .addOnFailureListener { onResult(false) }
+            .addOnFailureListener { err ->
+                val alreadyActive = (err as? ApiException)?.statusCode == ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING
+                onResult(alreadyActive)
+            }
     }
 
     override fun stopDiscovery() {

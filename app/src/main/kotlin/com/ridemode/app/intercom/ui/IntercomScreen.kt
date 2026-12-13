@@ -22,10 +22,10 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -61,8 +61,23 @@ fun IntercomScreen(
     var selectedRiderForPair by remember { mutableStateOf<VisibleRider?>(null) }
     var debugTaps by remember { mutableStateOf(0) }
 
-    LaunchedEffect(st.mode) {
-        if (st.mode != IntercomMode.FINDING && st.mode != IntercomMode.AUTHENTICATING) {
+    DisposableEffect(Unit) {
+        viewModel.startStandby()
+        onDispose {
+            viewModel.stopStandby()
+        }
+    }
+
+    LaunchedEffect(preconditions) {
+        if (preconditions.allPermissionsGranted && preconditions.locationEnabled && preconditions.bluetoothEnabled) {
+            viewModel.startStandby()
+        }
+    }
+
+    LaunchedEffect(st.mode, st.isSessionActive, st.authFeedback) {
+        if (st.isSessionActive || st.mode == IntercomMode.VISIBLE) {
+            selectedRiderForPair = null
+        } else if (st.mode == IntercomMode.IDLE && st.authFeedback?.startsWith("Synced with") == true) {
             selectedRiderForPair = null
         }
     }
@@ -160,22 +175,19 @@ fun IntercomScreen(
                 failedAttempts = st.visibleFailedAttempts,
                 onStop = { viewModel.stopVisible() },
             )
-            st.mode == IntercomMode.FINDING || st.mode == IntercomMode.AUTHENTICATING -> FindingView(
-                displayName = st.displayName,
-                riders = st.visibleRiders,
-                onSelect = {
-                    viewModel.clearAuthFeedback()
-                    selectedRiderForPair = it
-                },
-                onStop = { viewModel.stopFinding() },
-            )
             else -> IdleView(
                 state = st,
                 onNameChange = { viewModel.setDisplayName(it) },
                 onMakeVisible = { showVisiblePasswordDialog = true },
-                onFindRiders = { viewModel.startFinding() },
-                onForget = { viewModel.forgetRider(it) },
-                onToggleSession = { enabled -> if (enabled) viewModel.startSession() else viewModel.endSession() },
+                onRefreshNearby = { viewModel.refreshStandby() },
+                onConnectRider = { rider ->
+                    if (rider.isPaired) {
+                        viewModel.connectToRider(rider)
+                    } else {
+                        viewModel.clearAuthFeedback()
+                        selectedRiderForPair = rider
+                    }
+                },
                 onOpenLoopbackDebug = if (debugTaps >= 5 || st.loopbackActive) onOpenLoopbackDebug else null,
             )
         }
@@ -187,9 +199,8 @@ private fun IdleView(
     state: IntercomState,
     onNameChange: (String) -> Unit,
     onMakeVisible: () -> Unit,
-    onFindRiders: () -> Unit,
-    onForget: (String) -> Unit,
-    onToggleSession: (Boolean) -> Unit,
+    onRefreshNearby: () -> Unit,
+    onConnectRider: (VisibleRider) -> Unit,
     onOpenLoopbackDebug: (() -> Unit)?,
 ) {
     Surface(color = RideColors.Surface, shape = RoundedCornerShape(14.dp)) {
@@ -217,58 +228,83 @@ private fun IdleView(
                     Text("Make me visible", fontWeight = FontWeight.SemiBold)
                 }
                 OutlinedButton(
-                    onClick = onFindRiders,
+                    onClick = onRefreshNearby,
                     border = BorderStroke(1.dp, RideColors.BlueAccent),
                     modifier = Modifier.weight(1f).height(52.dp),
                     shape = RoundedCornerShape(12.dp),
                 ) {
-                    Text("Find riders", color = RideColors.BlueAccent, fontWeight = FontWeight.SemiBold)
+                    Text("Refresh", color = RideColors.BlueAccent, fontWeight = FontWeight.SemiBold)
                 }
             }
-        }
-    }
-
-    Surface(color = RideColors.Surface, shape = RoundedCornerShape(14.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(16.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text("Intercom session", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = RideColors.TextPrimary)
+            if (state.pairedRiders.isNotEmpty()) {
                 Text(
-                    if (state.pairedRiders.isEmpty()) "Pair with a rider first to enable"
-                    else "Auto-connects to ${state.pairedRiders.first().peerName}",
-                    fontSize = 13.sp,
+                    "Synced with ${state.pairedRiders.size} rider(s) — no password needed when nearby.",
+                    fontSize = 12.sp,
                     color = RideColors.TextSecondary,
                 )
             }
-            Switch(
-                checked = state.isSessionActive,
-                onCheckedChange = onToggleSession,
-                enabled = state.pairedRiders.isNotEmpty(),
-            )
         }
     }
 
     Surface(color = RideColors.Surface, shape = RoundedCornerShape(14.dp)) {
-        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Nearby riders", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = RideColors.TextPrimary)
+                Text(
+                    text = if (state.standbyActive) "Scanning..." else "Paused",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (state.standbyActive) RideColors.BlueAccent else RideColors.TextSecondary,
+                )
+            }
             state.authFeedback?.let { msg ->
                 Text(msg, fontSize = 13.sp, color = RideColors.BlueAccent, fontWeight = FontWeight.Medium)
             }
-            Text("Paired riders", fontWeight = FontWeight.SemiBold, color = RideColors.TextPrimary)
-            if (state.pairedRiders.isEmpty()) {
-                Text("No paired riders yet.", fontSize = 13.sp, color = RideColors.TextSecondary)
+            if (state.visibleRiders.isEmpty()) {
+                Text(
+                    "No riders nearby right now. Open Rider Intercom on your partner's phone (or tap 'Make me visible' for first-time pairing).",
+                    fontSize = 13.sp,
+                    color = RideColors.TextSecondary,
+                )
             } else {
-                state.pairedRiders.forEach { peer ->
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                state.visibleRiders.forEach { rider ->
+                    Surface(
+                        color = RideColors.SurfaceVariant,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("• ${peer.peerName}", color = RideColors.TextPrimary, fontSize = 15.sp)
-                        TextButton(onClick = { onForget(peer.peerIdHex) }) {
-                            Text("Forget", color = RideColors.RedStop)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = rider.displayName,
+                                    color = RideColors.TextPrimary,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = if (rider.isPaired) "Synced · No password needed" else "New rider · 1-time password",
+                                    color = if (rider.isPaired) RideColors.BlueAccent else RideColors.TextSecondary,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            Button(
+                                onClick = { onConnectRider(rider) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = RideColors.BlueStart,
+                                    contentColor = Color.White,
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text("Connect", fontWeight = FontWeight.SemiBold)
+                            }
                         }
                     }
                 }
@@ -307,7 +343,7 @@ private fun VisibleView(displayName: String, remainingSec: Int, failedAttempts: 
             Text("You are: $displayName", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = RideColors.TextPrimary)
             Text("Visible for $formatted", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = RideColors.BlueAccent)
             Text(
-                "Ask your riding partner to tap 'Find riders', select \"$displayName\", and enter your password.",
+                "Ask your riding partner to tap 'Connect' next to \"$displayName\" in Nearby riders and enter your password.",
                 fontSize = 13.sp,
                 color = RideColors.TextSecondary,
             )
@@ -326,44 +362,6 @@ private fun VisibleView(displayName: String, remainingSec: Int, failedAttempts: 
 }
 
 @Composable
-private fun FindingView(
-    displayName: String,
-    riders: List<VisibleRider>,
-    onSelect: (VisibleRider) -> Unit,
-    onStop: () -> Unit,
-) {
-    Surface(color = RideColors.Surface, shape = RoundedCornerShape(14.dp)) {
-        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("You are: $displayName", fontSize = 13.sp, color = RideColors.TextSecondary)
-            Text("Searching for visible riders...", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = RideColors.BlueAccent)
-            if (riders.isEmpty()) {
-                Text("No visible riders found nearby yet.", fontSize = 13.sp, color = RideColors.TextSecondary)
-            } else {
-                riders.forEach { r ->
-                    Surface(
-                        color = RideColors.SurfaceVariant,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth().clickable { onSelect(r) },
-                    ) {
-                        Text(
-                            text = r.displayName,
-                            modifier = Modifier.padding(14.dp),
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = RideColors.TextPrimary,
-                        )
-                    }
-                }
-            }
-            Spacer(Modifier.height(4.dp))
-            OutlinedButton(onClick = onStop, modifier = Modifier.fillMaxWidth().height(48.dp)) {
-                Text("Cancel", color = RideColors.TextPrimary)
-            }
-        }
-    }
-}
-
-@Composable
 private fun SessionView(
     state: IntercomState,
     onToggleMute: () -> Unit,
@@ -373,7 +371,7 @@ private fun SessionView(
     val statusLine = when {
         state.pausedForCall -> "PAUSED FOR CALL"
         state.mode == IntercomMode.CONNECTED -> "CONNECTED"
-        state.mode == IntercomMode.SEARCHING -> "SEARCHING FOR $peer"
+        state.mode == IntercomMode.SEARCHING -> "CONNECTING TO $peer"
         else -> "STARTING"
     }
     Surface(

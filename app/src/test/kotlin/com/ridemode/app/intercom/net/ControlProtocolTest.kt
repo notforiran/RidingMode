@@ -23,6 +23,7 @@ class ControlProtocolTest {
             ControlMessage.Ping(9, 123456789L),
             ControlMessage.Pong(9, 123456789L),
             ControlMessage.MuteState(true),
+            ControlMessage.SessionEnd,
         )
 
         for (m in msgs) {

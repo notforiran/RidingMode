@@ -45,8 +45,8 @@ interface IntercomSystemBridge {
 
 /**
  * Central state machine & coordinator for the Rider Intercom module.
- * Owns visibility/discovery pairing, encrypted PairStore persistence, live link supervision,
- * full-duplex Opus/Nearby audio streaming, ToneArbiter tones, and reconnect orchestration.
+ * Owns live Nearby standby presence/discovery, one-time password pairing into encrypted [PairStore],
+ * on-demand paired connect, resilient link supervision, audio route gating, and reconnects.
  */
 class IntercomController(
     private val log: IntercomLog,
@@ -72,19 +72,25 @@ class IntercomController(
     private val linkStateMachine = LinkStateMachine()
     private val toneArbiter = ToneArbiter()
 
+    private var standbyBucketJob: Job? = null
     private var visibleTimerJob: Job? = null
     private var joinerTimeoutJob: Job? = null
     private var sessionSetupJob: Job? = null
     private var reconnectJob: Job? = null
     private var reconnectAuthTimeoutJob: Job? = null
     private var supervisionJob: Job? = null
+    private var heartbeatJob: Job? = null
     private var toneArbiterJob: Job? = null
+    private var delayedStopJob: Job? = null
 
     private var pendingHostPassword: CharArray? = null
     private val peerLockouts = ConcurrentHashMap<String, LockoutRecord>()
     private val hostAttempts = ConcurrentHashMap<String, HostPairAttempt>()
+    private val pendingRxStreams = ConcurrentHashMap<String, InputStream>()
     private var joinerAttempt: JoinerPairAttempt? = null
 
+    @Volatile private var standbyRequestedByUi: Boolean = false
+    @Volatile private var sessionTargetPeer: StoredPairedRider? = null
     @Volatile private var activeEndpointId: String? = null
     @Volatile private var activeReconnectAttempt: ReconnectAttempt? = null
     @Volatile private var reconnectFailureStreak: Int = 0
@@ -101,10 +107,105 @@ class IntercomController(
         val clean = name.take(16)
         _state.update { it.copy(displayName = clean) }
         pairStore?.setDisplayName(clean)
+        if (!isSessionRunning && _state.value.mode == IntercomMode.IDLE && _state.value.standbyActive) {
+            restartStandbyAdvertising()
+        }
     }
 
     fun clearAuthFeedback() {
         _state.update { it.copy(authFeedback = null) }
+    }
+
+    /**
+     * Starts passive standby advertising (for paired riders) + Nearby discovery so the
+     * "Nearby riders" list reflects who is genuinely in range right now.
+     */
+    fun startStandby() {
+        standbyRequestedByUi = true
+        if (isSessionRunning) return
+        val mode = _state.value.mode
+        if (mode == IntercomMode.VISIBLE || mode == IntercomMode.AUTHENTICATING) return
+        val err = preconditionsProvider().firstBlockingError(requireEarbuds = false)
+        if (err != null) {
+            _state.update { it.copy(standbyActive = false) }
+            return
+        }
+        delayedStopJob?.cancel()
+        delayedStopJob = null
+        launchStandbyTransport()
+    }
+
+    fun refreshStandby() {
+        standbyRequestedByUi = true
+        if (isSessionRunning || _state.value.mode == IntercomMode.VISIBLE) return
+        val err = preconditionsProvider().firstBlockingError(requireEarbuds = false)
+        if (err != null) {
+            reportError(err)
+            return
+        }
+        standbyBucketJob?.cancel()
+        transport?.stopDiscovery()
+        transport?.stopAdvertising()
+        _state.update { it.copy(mode = IntercomMode.IDLE, visibleRiders = emptyList(), standbyActive = false, error = null) }
+        standbyBucketJob = scope.launch {
+            delay(150L)
+            if (standbyRequestedByUi && !isSessionRunning && _state.value.mode == IntercomMode.IDLE) {
+                launchStandbyTransport()
+            }
+        }
+    }
+
+    fun stopStandby() {
+        standbyRequestedByUi = false
+        standbyBucketJob?.cancel()
+        standbyBucketJob = null
+        _state.update { it.copy(standbyActive = false, visibleRiders = emptyList()) }
+        if (!isSessionRunning && _state.value.mode == IntercomMode.IDLE) {
+            transport?.stopAdvertising()
+            transport?.stopDiscovery()
+        }
+    }
+
+    private fun launchStandbyTransport() {
+        standbyBucketJob?.cancel()
+        _state.update { it.copy(mode = IntercomMode.IDLE, standbyActive = true, error = null) }
+        transport?.startAdvertising(buildStandbyEndpointInfo(acceptingNewPairs = false)) { ok ->
+            if (!ok && standbyRequestedByUi && !isSessionRunning && _state.value.mode == IntercomMode.IDLE) {
+                if (preconditionsProvider().firstBlockingError(requireEarbuds = false) != null) {
+                    _state.update { it.copy(standbyActive = false) }
+                }
+            }
+        }
+        transport?.startDiscovery { ok ->
+            if (!ok && standbyRequestedByUi && !isSessionRunning && _state.value.mode == IntercomMode.IDLE) {
+                if (preconditionsProvider().firstBlockingError(requireEarbuds = false) != null) {
+                    _state.update { it.copy(standbyActive = false) }
+                }
+            }
+        }
+        standbyBucketJob = scope.launch {
+            var currentBucket = Math.floorDiv(System.currentTimeMillis(), PairingCrypto.RECONNECT_BUCKET_MS)
+            while (standbyRequestedByUi && !isSessionRunning && _state.value.mode == IntercomMode.IDLE) {
+                delay(60_000L)
+                val nextBucket = Math.floorDiv(System.currentTimeMillis(), PairingCrypto.RECONNECT_BUCKET_MS)
+                if (nextBucket != currentBucket && standbyRequestedByUi && !isSessionRunning &&
+                    _state.value.mode == IntercomMode.IDLE
+                ) {
+                    currentBucket = nextBucket
+                    restartStandbyAdvertising()
+                }
+            }
+        }
+    }
+
+    private fun restartStandbyAdvertising() {
+        transport?.stopAdvertising()
+        scope.launch {
+            delay(100L)
+            if (standbyRequestedByUi && !isSessionRunning && _state.value.mode == IntercomMode.IDLE) {
+                transport?.startAdvertising(buildStandbyEndpointInfo(acceptingNewPairs = false))
+            }
+        }
     }
 
     fun startVisible(password: String) {
@@ -117,6 +218,8 @@ class IntercomController(
             _state.update { it.copy(authFeedback = "Password must be 4-12 characters") }
             return
         }
+        standbyBucketJob?.cancel()
+        standbyBucketJob = null
         cancelAllPairingState()
         transport?.stopAllEndpoints()
 
@@ -126,6 +229,8 @@ class IntercomController(
         _state.update {
             it.copy(
                 mode = IntercomMode.VISIBLE,
+                standbyActive = false,
+                visibleRiders = emptyList(),
                 visibleRemainingSec = 300,
                 visibleFailedAttempts = 0,
                 authFeedback = null,
@@ -134,15 +239,17 @@ class IntercomController(
         }
         log.event(DiagCode.INTERCOM_VISIBLE_START)
 
-        val advInfo = PairingCrypto.encodeVisibleEndpointInfo(_state.value.displayName)
-        transport?.startAdvertising(advInfo) { ok ->
-            if (!ok && _state.value.mode == IntercomMode.VISIBLE) {
-                stopVisible()
-                reportError(IntercomErrorReason.BLUETOOTH_OFF)
-            }
-        }
-
+        val advInfo = buildStandbyEndpointInfo(acceptingNewPairs = true)
         visibleTimerJob = scope.launch {
+            delay(120L)
+            if (_state.value.mode != IntercomMode.VISIBLE) return@launch
+            transport?.startAdvertising(advInfo) { ok ->
+                if (!ok && _state.value.mode == IntercomMode.VISIBLE) {
+                    val block = preconditionsProvider().firstBlockingError(requireEarbuds = false)
+                    stopVisible()
+                    reportError(block ?: IntercomErrorReason.BLUETOOTH_OFF)
+                }
+            }
             while (_state.value.mode == IntercomMode.VISIBLE && _state.value.visibleRemainingSec > 0) {
                 delay(1_000L)
                 var expired = false
@@ -158,6 +265,7 @@ class IntercomController(
                 }
                 if (expired) {
                     cleanupVisibility(logStop = true)
+                    maybeResumeStandbyAfterDelay()
                     break
                 }
             }
@@ -170,6 +278,7 @@ class IntercomController(
             _state.update { it.copy(mode = IntercomMode.IDLE, visibleRemainingSec = 0) }
         }
         cleanupVisibility(logStop = wasVisible)
+        maybeResumeStandbyAfterDelay()
     }
 
     fun startFinding() {
@@ -178,12 +287,15 @@ class IntercomController(
             reportError(err)
             return
         }
+        standbyBucketJob?.cancel()
+        standbyBucketJob = null
         cancelAllPairingState()
         transport?.stopAllEndpoints()
 
         _state.update {
             it.copy(
                 mode = IntercomMode.FINDING,
+                standbyActive = false,
                 visibleRiders = emptyList(),
                 authFeedback = null,
                 error = null,
@@ -205,6 +317,79 @@ class IntercomController(
         if (_state.value.mode == IntercomMode.FINDING || _state.value.mode == IntercomMode.AUTHENTICATING) {
             _state.update { it.copy(mode = IntercomMode.IDLE, visibleRiders = emptyList(), authFeedback = null) }
             log.event(DiagCode.INTERCOM_FIND_STOP)
+            maybeResumeStandbyAfterDelay()
+        }
+    }
+
+    /**
+     * Connects directly into a live Intercom voice session with an already-paired nearby rider
+     * (tapped via the blue "Connect" button in "Nearby riders" — zero password needed).
+     */
+    fun connectToPairedRider(rider: VisibleRider) {
+        val peerIdHex = rider.pairedPeerIdHex ?: return
+        val storedPeer = pairStore?.getRider(peerIdHex) ?: run {
+            _state.update { it.copy(authFeedback = "Pairing info not found — tap 'Make me visible' to pair") }
+            return
+        }
+        val err = preconditionsProvider().firstBlockingError(requireEarbuds = true)
+        if (err != null) {
+            PairingCrypto.wipe(storedPeer.pairKey)
+            reportError(err)
+            return
+        }
+
+        delayedStopJob?.cancel()
+        delayedStopJob = null
+        standbyBucketJob?.cancel()
+        standbyBucketJob = null
+        cancelAllPairingState()
+        clearPendingRxStreams()
+
+        pendingAssistantRestore = false
+        musicWasPlayingBeforeSession = systemBridge.isMusicPlaying()
+        assistantWasActive = systemBridge.isAssistantActive()
+        if (assistantWasActive) {
+            systemBridge.stopAssistant()
+        }
+
+        isSessionRunning = true
+        sessionTargetPeer = storedPeer
+        reconnectFailureStreak = 0
+        activeEndpointId = null
+        linkStateMachine.reset()
+        toneArbiter.reset()
+        val attempt = ReconnectAttempt(
+            endpointId = rider.endpointId,
+            peer = storedPeer,
+            localNonce = PairingCrypto.randomBytes(PairingCrypto.NONCE_BYTES),
+            isInitiator = true,
+        )
+        activeReconnectAttempt = attempt
+
+        _state.update {
+            it.copy(
+                mode = IntercomMode.SEARCHING,
+                standbyActive = false,
+                visibleRiders = emptyList(),
+                activePeerName = storedPeer.peerName,
+                linkQuality = LinkQuality.UNKNOWN,
+                isMuted = false,
+                peerMuted = false,
+                pausedForCall = false,
+                lastRttMs = null,
+                authFeedback = null,
+                error = null,
+            )
+        }
+        log.event(DiagCode.INTERCOM_SESSION_START)
+        startForegroundService()
+        startReconnectAuthWatchdog(rider.endpointId)
+
+        val advInfo = buildStandbyEndpointInfo(acceptingNewPairs = false)
+        transport?.requestConnection(advInfo, rider.endpointId) { ok ->
+            if (!ok && isSessionRunning && activeReconnectAttempt?.endpointId == rider.endpointId) {
+                handleSessionLinkDown()
+            }
         }
     }
 
@@ -220,6 +405,8 @@ class IntercomController(
             _state.update { it.copy(authFeedback = "Too many wrong attempts — wait ${waitSec}s") }
             return
         }
+        standbyBucketJob?.cancel()
+        standbyBucketJob = null
         clearJoinerAttempt()
         val attempt = JoinerPairAttempt(
             endpointId = endpointId,
@@ -227,18 +414,19 @@ class IntercomController(
             joinerNonce = PairingCrypto.randomBytes(PairingCrypto.NONCE_BYTES),
         )
         joinerAttempt = attempt
-        _state.update { it.copy(mode = IntercomMode.AUTHENTICATING, authFeedback = "Connecting...") }
+        _state.update { it.copy(mode = IntercomMode.AUTHENTICATING, standbyActive = false, authFeedback = "Connecting...") }
 
-        val localInfo = PairingCrypto.encodeVisibleEndpointInfo(_state.value.displayName)
+        val localInfo = buildStandbyEndpointInfo(acceptingNewPairs = false)
         transport?.requestConnection(localInfo, endpointId) { initiatedOk ->
             if (!initiatedOk && joinerAttempt?.endpointId == endpointId) {
                 clearJoinerAttempt()
                 _state.update {
                     it.copy(
-                        mode = IntercomMode.FINDING,
+                        mode = if (standbyRequestedByUi) IntercomMode.IDLE else IntercomMode.FINDING,
                         authFeedback = "Could not reach rider, try again",
                     )
                 }
+                if (standbyRequestedByUi) maybeResumeStandbyAfterDelay()
             }
         }
         joinerTimeoutJob?.cancel()
@@ -249,10 +437,11 @@ class IntercomController(
                 clearJoinerAttempt()
                 _state.update {
                     it.copy(
-                        mode = IntercomMode.FINDING,
+                        mode = if (standbyRequestedByUi) IntercomMode.IDLE else IntercomMode.FINDING,
                         authFeedback = "Pairing timed out",
                     )
                 }
+                if (standbyRequestedByUi) maybeResumeStandbyAfterDelay()
             }
         }
     }
@@ -267,13 +456,23 @@ class IntercomController(
 
     fun startSession() {
         val st = _state.value
-        if (st.pairedRiders.isEmpty()) return
+        val target = pairStore?.allStoredRiders()?.firstOrNull() ?: return
+        if (st.pairedRiders.isEmpty()) {
+            PairingCrypto.wipe(target.pairKey)
+            return
+        }
         val err = preconditionsProvider().firstBlockingError(requireEarbuds = true)
         if (err != null) {
+            PairingCrypto.wipe(target.pairKey)
             reportError(err)
             return
         }
+        delayedStopJob?.cancel()
+        delayedStopJob = null
+        standbyBucketJob?.cancel()
+        standbyBucketJob = null
         cancelAllPairingState()
+        clearPendingRxStreams()
         transport?.stopAllEndpoints()
 
         pendingAssistantRestore = false
@@ -283,8 +482,8 @@ class IntercomController(
             systemBridge.stopAssistant()
         }
 
-        val peer = st.pairedRiders.first()
         isSessionRunning = true
+        sessionTargetPeer = target
         reconnectFailureStreak = 0
         activeEndpointId = null
         activeReconnectAttempt = null
@@ -294,7 +493,9 @@ class IntercomController(
         _state.update {
             it.copy(
                 mode = IntercomMode.SEARCHING,
-                activePeerName = peer.peerName,
+                standbyActive = false,
+                visibleRiders = emptyList(),
+                activePeerName = target.peerName,
                 linkQuality = LinkQuality.UNKNOWN,
                 isMuted = false,
                 peerMuted = false,
@@ -337,7 +538,10 @@ class IntercomController(
                 onReturned = { onHeadsetReconnectedDuringSession() },
             )
             startToneArbiterLoop()
-            scheduleReconnectSearch(immediate = true)
+            // Only kick off blind reconnect search if we don't already have an endpoint connection in progress.
+            if (activeReconnectAttempt == null && activeEndpointId == null) {
+                scheduleReconnectSearch(immediate = true)
+            }
         }
     }
 
@@ -426,6 +630,8 @@ class IntercomController(
 
     fun endSession(restoreAssistant: Boolean = true) {
         val wasRunning = isSessionRunning
+        val epToNotify = if (wasRunning && linkStateMachine.handshakeOk) activeEndpointId else null
+
         isSessionRunning = false
         sessionSetupJob?.cancel()
         sessionSetupJob = null
@@ -435,6 +641,8 @@ class IntercomController(
         reconnectAuthTimeoutJob = null
         supervisionJob?.cancel()
         supervisionJob = null
+        heartbeatJob?.cancel()
+        heartbeatJob = null
         toneArbiterJob?.cancel()
         toneArbiterJob = null
 
@@ -443,11 +651,27 @@ class IntercomController(
 
         toneArbiter.reset()
         linkStateMachine.reset()
+        clearPendingRxStreams()
         activeEndpointId = null
         activeReconnectAttempt = null
+        sessionTargetPeer?.let { PairingCrypto.wipe(it.pairKey) }
+        sessionTargetPeer = null
 
-        transport?.stopAllEndpoints()
         audioPipeline?.stopAll()
+        if (epToNotify != null && transport != null) {
+            transport.sendBytes(epToNotify, ControlProtocol.encode(ControlMessage.SessionEnd))
+            delayedStopJob?.cancel()
+            delayedStopJob = scope.launch {
+                delay(90L)
+                if (!isSessionRunning) {
+                    transport.stopAllEndpoints()
+                    maybeResumeStandbyAfterDelay()
+                }
+            }
+        } else {
+            transport?.stopAllEndpoints()
+            maybeResumeStandbyAfterDelay()
+        }
 
         _state.update {
             it.copy(
@@ -509,30 +733,66 @@ class IntercomController(
 
     fun clearError() {
         _state.update { it.copy(mode = IntercomMode.IDLE, error = null) }
+        maybeResumeStandbyAfterDelay()
     }
 
     // ---- TransportListener callbacks ----
 
     override fun onEndpointFound(endpointId: String, endpointInfo: ByteArray) {
         val st = _state.value
-        if (st.mode == IntercomMode.FINDING || st.mode == IntercomMode.AUTHENTICATING) {
-            val parsed = PairingCrypto.decodeEndpointInfo(endpointInfo) as? EndpointAdvertisingPayload.Visible ?: return
-            _state.update { cur ->
-                val existing = cur.visibleRiders.firstOrNull { it.endpointId == endpointId }
-                val updated = VisibleRider(
-                    endpointId = endpointId,
-                    displayName = parsed.displayName,
-                    blockedUntilMs = existing?.blockedUntilMs ?: 0L,
-                )
-                cur.copy(visibleRiders = cur.visibleRiders.filterNot { it.endpointId == endpointId } + updated)
+        val match = matchEndpointInfo(endpointInfo)
+
+        if (!isSessionRunning && (st.mode == IntercomMode.IDLE || st.mode == IntercomMode.FINDING || st.mode == IntercomMode.AUTHENTICATING)) {
+            if (match == null) return
+            val matchedPeer = match.pairedPeer
+            if (matchedPeer != null) {
+                val syncedName = match.displayName.takeIf { it.isNotBlank() && it != "Rider" } ?: matchedPeer.peerName
+                if (syncedName != matchedPeer.peerName) {
+                    pairStore?.updatePeerName(matchedPeer.peerIdHex, syncedName)
+                }
+                _state.update { cur ->
+                    val existing = cur.visibleRiders.firstOrNull { it.endpointId == endpointId }
+                    val updated = VisibleRider(
+                        endpointId = endpointId,
+                        displayName = syncedName,
+                        pairedPeerIdHex = matchedPeer.peerIdHex,
+                        acceptingNewPairs = match.acceptingNewPairs,
+                        blockedUntilMs = existing?.blockedUntilMs ?: 0L,
+                    )
+                    cur.copy(
+                        pairedRiders = pairStore?.listRiders() ?: cur.pairedRiders,
+                        visibleRiders = sortNearbyRiders(cur.visibleRiders.filterNot { it.endpointId == endpointId } + updated),
+                    )
+                }
+            } else {
+                PairingCrypto.wipe(matchedPeer?.pairKey)
+                if (!match.acceptingNewPairs) return
+                _state.update { cur ->
+                    val existing = cur.visibleRiders.firstOrNull { it.endpointId == endpointId }
+                    val updated = VisibleRider(
+                        endpointId = endpointId,
+                        displayName = match.displayName,
+                        pairedPeerIdHex = null,
+                        acceptingNewPairs = true,
+                        blockedUntilMs = existing?.blockedUntilMs ?: 0L,
+                    )
+                    cur.copy(visibleRiders = sortNearbyRiders(cur.visibleRiders.filterNot { it.endpointId == endpointId } + updated))
+                }
             }
             return
         }
 
         if (isSessionRunning && st.mode == IntercomMode.SEARCHING && activeReconnectAttempt == null) {
-            val rec = PairingCrypto.decodeEndpointInfo(endpointInfo) as? EndpointAdvertisingPayload.Reconnect ?: return
-            val matchedPeer = findPeerByToken(rec.token) ?: return
-            if (!PairingCrypto.isInitiator(pairStore?.deviceIdHex().orEmpty(), matchedPeer.peerIdHex)) return
+            val matchedPeer = match?.pairedPeer ?: return
+            val targetPeer = sessionTargetPeer
+            if (targetPeer != null && !targetPeer.peerIdHex.equals(matchedPeer.peerIdHex, ignoreCase = true)) {
+                PairingCrypto.wipe(matchedPeer.pairKey)
+                return
+            }
+            if (!PairingCrypto.isInitiator(pairStore?.deviceIdHex().orEmpty(), matchedPeer.peerIdHex)) {
+                PairingCrypto.wipe(matchedPeer.pairKey)
+                return
+            }
 
             activeReconnectAttempt = ReconnectAttempt(
                 endpointId = endpointId,
@@ -548,11 +808,13 @@ class IntercomController(
                     handleSessionLinkDown()
                 }
             }
+        } else {
+            PairingCrypto.wipe(match?.pairedPeer?.pairKey)
         }
     }
 
     override fun onEndpointLost(endpointId: String) {
-        if (_state.value.mode == IntercomMode.FINDING || _state.value.mode == IntercomMode.AUTHENTICATING) {
+        if (!isSessionRunning) {
             _state.update { st ->
                 st.copy(visibleRiders = st.visibleRiders.filterNot { it.endpointId == endpointId })
             }
@@ -565,8 +827,9 @@ class IntercomController(
         isIncomingConnection: Boolean,
         endpointInfo: ByteArray,
     ) {
-        when (_state.value.mode) {
-            IntercomMode.VISIBLE -> {
+        val currentMode = _state.value.mode
+        when {
+            currentMode == IntercomMode.VISIBLE -> {
                 if (!isIncomingConnection || pendingHostPassword == null) {
                     transport?.rejectConnection(endpointId)
                     return
@@ -580,7 +843,7 @@ class IntercomController(
                 hostAttempts[endpointId] = attempt
                 transport?.acceptConnection(endpointId)
             }
-            IntercomMode.AUTHENTICATING -> {
+            currentMode == IntercomMode.AUTHENTICATING -> {
                 val activeJoiner = joinerAttempt
                 if (activeJoiner != null && activeJoiner.endpointId == endpointId) {
                     activeJoiner.authBind = authBind.copyOf()
@@ -589,22 +852,37 @@ class IntercomController(
                     transport?.rejectConnection(endpointId)
                 }
             }
-            IntercomMode.SEARCHING -> {
-                if (!isSessionRunning) {
-                    transport?.rejectConnection(endpointId)
-                    return
-                }
+            isSessionRunning && currentMode == IntercomMode.SEARCHING -> {
                 val existing = activeReconnectAttempt
                 if (!isIncomingConnection && existing != null && existing.endpointId == endpointId) {
                     existing.authBind = authBind.copyOf()
                     linkStateMachine.onTransportConnected()
+                    transport?.stopDiscovery()
+                    transport?.stopAdvertising()
                     transport?.acceptConnection(endpointId)
-                } else if (isIncomingConnection && existing == null && activeEndpointId == null) {
-                    val rec = PairingCrypto.decodeEndpointInfo(endpointInfo) as? EndpointAdvertisingPayload.Reconnect
-                    val matched = rec?.let { findPeerByToken(it.token) }
+                } else if (isIncomingConnection && activeEndpointId == null) {
+                    val matched = matchEndpointInfo(endpointInfo)?.pairedPeer
                     if (matched == null) {
                         transport?.rejectConnection(endpointId)
                         return
+                    }
+                    val target = sessionTargetPeer
+                    if (target != null && !target.peerIdHex.equals(matched.peerIdHex, ignoreCase = true)) {
+                        PairingCrypto.wipe(matched.pairKey)
+                        transport?.rejectConnection(endpointId)
+                        return
+                    }
+                    // Simultaneous-tap glare tie-breaker: smaller deviceId keeps initiator role.
+                    if (existing != null) {
+                        val weHavePriority = PairingCrypto.isInitiator(pairStore?.deviceIdHex().orEmpty(), matched.peerIdHex)
+                        if (weHavePriority) {
+                            PairingCrypto.wipe(matched.pairKey)
+                            transport?.rejectConnection(endpointId)
+                            return
+                        }
+                        if (existing.endpointId != endpointId) {
+                            transport?.disconnectFromEndpoint(existing.endpointId)
+                        }
                     }
                     val respAttempt = ReconnectAttempt(
                         endpointId = endpointId,
@@ -616,10 +894,79 @@ class IntercomController(
                     activeReconnectAttempt = respAttempt
                     linkStateMachine.onTransportConnected()
                     startReconnectAuthWatchdog(endpointId)
+                    transport?.stopDiscovery()
+                    transport?.stopAdvertising()
                     transport?.acceptConnection(endpointId)
                 } else {
                     transport?.rejectConnection(endpointId)
                 }
+            }
+            !isSessionRunning && currentMode == IntercomMode.IDLE && isIncomingConnection -> {
+                val matched = matchEndpointInfo(endpointInfo)?.pairedPeer
+                if (matched == null) {
+                    transport?.rejectConnection(endpointId)
+                    return
+                }
+                val err = preconditionsProvider().firstBlockingError(requireEarbuds = true)
+                if (err != null) {
+                    val peerLabel = matched.peerName
+                    PairingCrypto.wipe(matched.pairKey)
+                    transport?.rejectConnection(endpointId)
+                    _state.update {
+                        it.copy(authFeedback = "$peerLabel tried to connect — ${err.message}")
+                    }
+                    return
+                }
+                delayedStopJob?.cancel()
+                delayedStopJob = null
+                standbyBucketJob?.cancel()
+                standbyBucketJob = null
+                cancelAllPairingState()
+                clearPendingRxStreams()
+
+                pendingAssistantRestore = false
+                musicWasPlayingBeforeSession = systemBridge.isMusicPlaying()
+                assistantWasActive = systemBridge.isAssistantActive()
+                if (assistantWasActive) {
+                    systemBridge.stopAssistant()
+                }
+
+                isSessionRunning = true
+                sessionTargetPeer = matched
+                reconnectFailureStreak = 0
+                activeEndpointId = null
+                linkStateMachine.reset()
+                toneArbiter.reset()
+                activeReconnectAttempt = ReconnectAttempt(
+                    endpointId = endpointId,
+                    peer = matched,
+                    localNonce = PairingCrypto.randomBytes(PairingCrypto.NONCE_BYTES),
+                    isInitiator = false,
+                    authBind = authBind.copyOf(),
+                )
+                linkStateMachine.onTransportConnected()
+
+                _state.update {
+                    it.copy(
+                        mode = IntercomMode.SEARCHING,
+                        standbyActive = false,
+                        visibleRiders = emptyList(),
+                        activePeerName = matched.peerName,
+                        linkQuality = LinkQuality.UNKNOWN,
+                        isMuted = false,
+                        peerMuted = false,
+                        pausedForCall = false,
+                        lastRttMs = null,
+                        authFeedback = null,
+                        error = null,
+                    )
+                }
+                log.event(DiagCode.INTERCOM_SESSION_START)
+                startForegroundService()
+                startReconnectAuthWatchdog(endpointId)
+                transport?.stopDiscovery()
+                transport?.stopAdvertising()
+                transport?.acceptConnection(endpointId)
             }
             else -> {
                 transport?.rejectConnection(endpointId)
@@ -651,10 +998,11 @@ class IntercomController(
                 clearJoinerAttempt()
                 _state.update {
                     it.copy(
-                        mode = IntercomMode.FINDING,
+                        mode = if (standbyRequestedByUi) IntercomMode.IDLE else IntercomMode.FINDING,
                         authFeedback = "Connection failed, try again",
                     )
                 }
+                if (standbyRequestedByUi) maybeResumeStandbyAfterDelay()
             } else {
                 _state.update { it.copy(authFeedback = "Verifying password...") }
             }
@@ -667,6 +1015,8 @@ class IntercomController(
                 handleSessionLinkDown()
                 return
             }
+            // Mark activeEndpointId immediately so early RX streams can be buffered cleanly until handshakeOk.
+            activeEndpointId = endpointId
             if (!rec.isInitiator) {
                 val store = pairStore ?: return
                 val challenge = ControlMessage.HelloChallenge(
@@ -690,10 +1040,11 @@ class IntercomController(
             clearJoinerAttempt()
             _state.update {
                 it.copy(
-                    mode = IntercomMode.FINDING,
+                    mode = if (standbyRequestedByUi) IntercomMode.IDLE else IntercomMode.FINDING,
                     authFeedback = "Disconnected during pairing",
                 )
             }
+            if (standbyRequestedByUi) maybeResumeStandbyAfterDelay()
             return
         }
 
@@ -761,14 +1112,31 @@ class IntercomController(
                     _state.update { it.copy(peerMuted = msg.muted) }
                 }
             }
+            ControlMessage.SessionEnd -> {
+                if (isSessionRunning && endpointId == activeEndpointId) {
+                    val peerLabel = _state.value.activePeerName ?: "Rider"
+                    _state.update { it.copy(authFeedback = "$peerLabel ended session") }
+                    activeEndpointId = null // Avoid echoing SessionEnd back over closing link.
+                    endSession(restoreAssistant = true)
+                }
+            }
         }
     }
 
     override fun onStreamReceived(endpointId: String, stream: InputStream) {
-        if (!isSessionRunning || endpointId != activeEndpointId || !linkStateMachine.handshakeOk) {
+        if (!isSessionRunning || (endpointId != activeEndpointId && activeReconnectAttempt?.endpointId != endpointId)) {
             runCatching { stream.close() }
             return
         }
+        if (endpointId != activeEndpointId || !linkStateMachine.handshakeOk) {
+            // Nearby can deliver STREAM slightly before ProofH finishes verifying: hold cleanly instead of closing.
+            pendingRxStreams.put(endpointId, stream)?.let { stale -> runCatching { stale.close() } }
+            return
+        }
+        attachRxStream(endpointId, stream)
+    }
+
+    private fun attachRxStream(endpointId: String, stream: InputStream) {
         audioPipeline?.startRxStream(
             input = stream,
             onPeerMutedChanged = { muted -> _state.update { it.copy(peerMuted = muted) } },
@@ -836,24 +1204,13 @@ class IntercomController(
         reconnectAuthTimeoutJob = null
         activeEndpointId = endpointId
         supervisionJob?.cancel()
-        audioPipeline?.setMuted(_state.value.isMuted)
-        audioPipeline?.startTxStream(
-            sendStream = { input -> transport?.sendStream(endpointId, input) },
-            onStreamError = {
-                if (isSessionRunning && activeEndpointId == endpointId) {
-                    if (linkStateMachine.onStreamFailed()) {
-                        onLinkLostTransition()
-                    }
-                    handleSessionLinkDown()
-                }
-            },
-        )
+        heartbeatJob?.cancel()
 
-        supervisionJob = scope.launch {
+        // Start Heartbeat/Ping loop immediately on IO/scope so link goes UP smoothly.
+        heartbeatJob = scope.launch {
             var hbSeq = 0
             var pingSeq = 0
             var lastPingAt = nowMonoMs()
-            // Send immediate first HB right away so peer hits >=2 HBs quickly.
             while (isSessionRunning && activeEndpointId == endpointId) {
                 val muted = _state.value.isMuted
                 transport?.sendBytes(endpointId, ControlProtocol.encode(ControlMessage.Heartbeat(hbSeq++, muted)))
@@ -865,6 +1222,34 @@ class IntercomController(
                 delay(LinkStateMachine.HEARTBEAT_INTERVAL_MS)
             }
         }
+
+        // Ensure BT SCO route & playout engine are ready BEFORE opening CaptureEngine AudioRecord.
+        supervisionJob = scope.launch(Dispatchers.IO) {
+            val ready = audioPipeline?.ensurePlayoutReady() ?: true
+            if (!isSessionRunning || activeEndpointId != endpointId) return@launch
+            if (!ready) {
+                endSession(restoreAssistant = false)
+                reportError(IntercomErrorReason.AUDIO_ROUTE_FAILED)
+                return@launch
+            }
+
+            pendingRxStreams.remove(endpointId)?.let { buffered ->
+                attachRxStream(endpointId, buffered)
+            }
+
+            audioPipeline?.setMuted(_state.value.isMuted)
+            audioPipeline?.startTxStream(
+                sendStream = { input -> transport?.sendStream(endpointId, input) },
+                onStreamError = {
+                    if (isSessionRunning && activeEndpointId == endpointId) {
+                        if (linkStateMachine.onStreamFailed()) {
+                            onLinkLostTransition()
+                        }
+                        handleSessionLinkDown()
+                    }
+                },
+            )
+        }
     }
 
     private fun handleSessionLinkDown() {
@@ -873,13 +1258,16 @@ class IntercomController(
         reconnectAuthTimeoutJob = null
         supervisionJob?.cancel()
         supervisionJob = null
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        clearPendingRxStreams()
         activeEndpointId = null
         activeReconnectAttempt = null
         linkStateMachine.reset()
         audioPipeline?.stopStreamsKeepPlayout()
         transport?.stopAllEndpoints()
 
-        val peerName = pairStore?.listRiders()?.firstOrNull()?.peerName ?: _state.value.activePeerName
+        val peerName = sessionTargetPeer?.peerName ?: pairStore?.listRiders()?.firstOrNull()?.peerName ?: _state.value.activePeerName
         _state.update {
             it.copy(
                 mode = IntercomMode.SEARCHING,
@@ -895,8 +1283,8 @@ class IntercomController(
     private fun startReconnectAuthWatchdog(endpointId: String) {
         reconnectAuthTimeoutJob?.cancel()
         reconnectAuthTimeoutJob = scope.launch {
-            delay(10_000L)
-            if (isSessionRunning && activeEndpointId == null && activeReconnectAttempt?.endpointId == endpointId) {
+            delay(12_000L)
+            if (isSessionRunning && !linkStateMachine.handshakeOk && activeReconnectAttempt?.endpointId == endpointId) {
                 log.event(DiagCode.INTERCOM_RECONNECT_ATTEMPT, Outcome.REJECTED)
                 handleSessionLinkDown()
             }
@@ -912,11 +1300,14 @@ class IntercomController(
                 reconnectFailureStreak++
                 log.event(DiagCode.INTERCOM_RECONNECT_ATTEMPT)
                 delay(backoffMs)
+            } else {
+                // Brief yield after stopAllEndpoints() if restarting.
+                delay(80L)
             }
-            if (!isSessionRunning || activeEndpointId != null) return@launch
+            if (!isSessionRunning || (activeEndpointId != null && linkStateMachine.handshakeOk)) return@launch
 
             val store = pairStore ?: return@launch
-            val peer = store.allStoredRiders().firstOrNull() ?: return@launch
+            val peer = sessionTargetPeer ?: store.allStoredRiders().firstOrNull() ?: return@launch
             val isInit = PairingCrypto.isInitiator(store.deviceIdHex(), peer.peerIdHex)
 
             if (isInit) {
@@ -939,13 +1330,75 @@ class IntercomController(
         }
     }
 
-    private fun findPeerByToken(token: ByteArray): StoredPairedRider? {
+    private fun maybeResumeStandbyAfterDelay() {
+        if (!standbyRequestedByUi || isSessionRunning) return
+        standbyBucketJob?.cancel()
+        standbyBucketJob = scope.launch {
+            delay(250L)
+            if (standbyRequestedByUi && !isSessionRunning && _state.value.mode == IntercomMode.IDLE) {
+                startStandby()
+            }
+        }
+    }
+
+    private fun buildStandbyEndpointInfo(acceptingNewPairs: Boolean): ByteArray {
+        val riders = pairStore?.allStoredRiders().orEmpty()
+        return try {
+            val keys = riders.take(PairingCrypto.MAX_ADVERTISED_TOKENS).map { it.pairKey }
+            PairingCrypto.encodeStandbyEndpointInfo(
+                displayName = _state.value.displayName,
+                pairKeys = keys,
+                acceptingNewPairs = acceptingNewPairs,
+            )
+        } finally {
+            for (r in riders) PairingCrypto.wipe(r.pairKey)
+        }
+    }
+
+    private data class EndpointMatch(
+        val displayName: String,
+        val acceptingNewPairs: Boolean,
+        val pairedPeer: StoredPairedRider?,
+    )
+
+    private fun matchEndpointInfo(endpointInfo: ByteArray): EndpointMatch? {
+        return when (val decoded = PairingCrypto.decodeEndpointInfo(endpointInfo)) {
+            is EndpointAdvertisingPayload.Standby -> {
+                val peer = findPeerByAnyToken(decoded.tokens)
+                EndpointMatch(
+                    displayName = decoded.displayName,
+                    acceptingNewPairs = decoded.acceptingNewPairs,
+                    pairedPeer = peer,
+                )
+            }
+            is EndpointAdvertisingPayload.Visible -> EndpointMatch(
+                displayName = decoded.displayName,
+                acceptingNewPairs = true,
+                pairedPeer = null,
+            )
+            is EndpointAdvertisingPayload.Reconnect -> {
+                val peer = findPeerByToken(decoded.token)
+                EndpointMatch(
+                    displayName = peer?.peerName ?: "Rider",
+                    acceptingNewPairs = false,
+                    pairedPeer = peer,
+                )
+            }
+            null -> null
+        }
+    }
+
+    private fun findPeerByToken(token: ByteArray): StoredPairedRider? =
+        findPeerByAnyToken(listOf(token))
+
+    private fun findPeerByAnyToken(tokens: List<ByteArray>): StoredPairedRider? {
+        if (tokens.isEmpty()) return null
         val store = pairStore ?: return null
         val now = System.currentTimeMillis()
         val all = store.allStoredRiders()
         var match: StoredPairedRider? = null
         for (rider in all) {
-            if (match == null && PairingCrypto.matchesAdvToken(rider.pairKey, token, now)) {
+            if (match == null && tokens.any { tok -> PairingCrypto.matchesAdvToken(rider.pairKey, tok, now) }) {
                 match = rider
             } else {
                 PairingCrypto.wipe(rider.pairKey)
@@ -953,6 +1406,9 @@ class IntercomController(
         }
         return match
     }
+
+    private fun sortNearbyRiders(riders: List<VisibleRider>): List<VisibleRider> =
+        riders.sortedWith(compareByDescending<VisibleRider> { it.isPaired }.thenBy { it.displayName.lowercase() })
 
     private fun handleReconnectChallenge(endpointId: String, msg: ControlMessage.HelloChallenge) {
         val attempt = activeReconnectAttempt ?: return
@@ -1172,12 +1628,13 @@ class IntercomController(
                         visibleRemainingSec = 0,
                         visibleFailedAttempts = 0,
                         pairedRiders = store.listRiders(),
-                        authFeedback = "Paired with $peerName",
+                        authFeedback = "Synced with $peerName — tap Connect anytime",
                     )
                 }
                 scope.launch {
                     delay(250L)
                     transport?.stopAllEndpoints()
+                    maybeResumeStandbyAfterDelay()
                 }
             } finally {
                 PairingCrypto.wipe(pairKey)
@@ -1215,6 +1672,7 @@ class IntercomController(
             scope.launch {
                 delay(200L)
                 cleanupVisibility(logStop = true)
+                maybeResumeStandbyAfterDelay()
             }
         }
     }
@@ -1275,12 +1733,13 @@ class IntercomController(
                 mode = IntercomMode.IDLE,
                 visibleRiders = emptyList(),
                 pairedRiders = store.listRiders(),
-                authFeedback = "Paired with $peerName",
+                authFeedback = "Synced with $peerName — tap Connect anytime",
             )
         }
         scope.launch {
             delay(200L)
             transport?.stopAllEndpoints()
+            maybeResumeStandbyAfterDelay()
         }
     }
 
@@ -1306,14 +1765,26 @@ class IntercomController(
             RejectReason.BAD_PROOF -> "Pairing verification failed"
             RejectReason.BUSY -> "Rider is busy"
         }
-        _state.update { it.copy(mode = IntercomMode.FINDING, authFeedback = feedback) }
+        _state.update {
+            it.copy(
+                mode = if (standbyRequestedByUi) IntercomMode.IDLE else IntercomMode.FINDING,
+                authFeedback = feedback,
+            )
+        }
         transport?.disconnectFromEndpoint(endpointId)
+        if (standbyRequestedByUi) maybeResumeStandbyAfterDelay()
     }
 
     private fun failJoiner(endpointId: String, feedback: String) {
         clearJoinerAttempt()
         transport?.disconnectFromEndpoint(endpointId)
-        _state.update { it.copy(mode = IntercomMode.FINDING, authFeedback = feedback) }
+        _state.update {
+            it.copy(
+                mode = if (standbyRequestedByUi) IntercomMode.IDLE else IntercomMode.FINDING,
+                authFeedback = feedback,
+            )
+        }
+        if (standbyRequestedByUi) maybeResumeStandbyAfterDelay()
     }
 
     private fun cleanupVisibility(logStop: Boolean) {
@@ -1337,6 +1808,14 @@ class IntercomController(
         clearJoinerAttempt()
     }
 
+    private fun clearPendingRxStreams() {
+        val it = pendingRxStreams.values.iterator()
+        while (it.hasNext()) {
+            runCatching { it.next().close() }
+            it.remove()
+        }
+    }
+
     private fun wipeHostPassword() {
         PairingCrypto.wipeChars(pendingHostPassword)
         pendingHostPassword = null
@@ -1350,7 +1829,7 @@ class IntercomController(
     }
 
     private fun reportError(reason: IntercomErrorReason) {
-        _state.update { it.copy(mode = IntercomMode.ERROR, error = reason) }
+        _state.update { it.copy(mode = IntercomMode.ERROR, standbyActive = false, error = reason) }
         log.event(DiagCode.INTERCOM_ERROR, Outcome.REJECTED)
     }
 

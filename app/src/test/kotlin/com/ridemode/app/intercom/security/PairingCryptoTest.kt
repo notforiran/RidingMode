@@ -66,6 +66,22 @@ class PairingCryptoTest {
     }
 
     @Test
+    fun standbyEndpointInfoCarriesMultipleTokensAndVisibilityFlag() {
+        val key1 = PairingCrypto.randomBytes(PairingCrypto.KEY_BYTES)
+        val key2 = PairingCrypto.randomBytes(PairingCrypto.KEY_BYTES)
+        val otherKey = PairingCrypto.randomBytes(PairingCrypto.KEY_BYTES)
+        val now = 1_800_000_000_000L
+        val encoded = PairingCrypto.encodeStandbyEndpointInfo("Amin", listOf(key1, key2), acceptingNewPairs = true, nowMs = now)
+        val decoded = PairingCrypto.decodeEndpointInfo(encoded) as EndpointAdvertisingPayload.Standby
+        assertEquals("Amin", decoded.displayName)
+        assertTrue(decoded.acceptingNewPairs)
+        assertEquals(2, decoded.tokens.size)
+        assertTrue(decoded.tokens.any { PairingCrypto.matchesAdvToken(key1, it, now) })
+        assertTrue(decoded.tokens.any { PairingCrypto.matchesAdvToken(key2, it, now) })
+        assertFalse(decoded.tokens.any { PairingCrypto.matchesAdvToken(otherKey, it, now) })
+    }
+
+    @Test
     fun initiatorIsLexicographicallySmallerId() {
         val smaller = "0000000000000000000000000000000a"
         val larger = "000000000000000000000000000000ff"

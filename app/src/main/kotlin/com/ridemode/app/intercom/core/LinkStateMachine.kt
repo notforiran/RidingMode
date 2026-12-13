@@ -10,8 +10,9 @@ class LinkStateMachine {
     companion object {
         const val HEARTBEAT_INTERVAL_MS = 500L
         const val PING_INTERVAL_MS = 2_000L
-        const val HB_TIMEOUT_MS = 3_000L
-        const val HANDSHAKE_HB_WAIT_TIMEOUT_MS = 5_000L
+        // Allow enough grace for Nearby P2P_POINT_TO_POINT Bluetooth->Wi-Fi upgrade pauses.
+        const val HB_TIMEOUT_MS = 6_000L
+        const val HANDSHAKE_HB_WAIT_TIMEOUT_MS = 10_000L
         const val MIN_HEARTBEATS_FOR_UP = 2
     }
 

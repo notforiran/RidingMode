@@ -35,12 +35,17 @@ data class PairedRider(
 data class VisibleRider(
     val endpointId: String,
     val displayName: String,
+    val pairedPeerIdHex: String? = null,
+    val acceptingNewPairs: Boolean = false,
     val blockedUntilMs: Long = 0L,
-)
+) {
+    val isPaired: Boolean get() = pairedPeerIdHex != null
+}
 
 data class IntercomState(
     val mode: IntercomMode = IntercomMode.IDLE,
     val displayName: String = "Rider-0000",
+    val standbyActive: Boolean = false,
     val visibleRemainingSec: Int = 0,
     val visibleFailedAttempts: Int = 0,
     val visibleRiders: List<VisibleRider> = emptyList(),
@@ -58,5 +63,5 @@ data class IntercomState(
     val isSessionActive: Boolean
         get() = mode == IntercomMode.CONNECTED ||
             mode == IntercomMode.SEARCHING ||
-            mode == IntercomMode.AUTHENTICATING && activePeerName != null
+            (mode == IntercomMode.AUTHENTICATING && activePeerName != null)
 }

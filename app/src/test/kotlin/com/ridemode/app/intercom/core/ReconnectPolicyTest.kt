@@ -153,6 +153,96 @@ class ReconnectPolicyTest {
         }
     }
 
+    @Test
+    fun standbyListsNearbyPairedRiderAndConnectsDirectlyWithoutPasswordOrAutoConnect() {
+        val idInit = "fffffffffffffffffffffffffffffffa" // Larger ID can still initiate via manual Connect button
+        val idResp = "00000000000000000000000000000001"
+        val idOldFirst = "00000000000000000000000000000099"
+        val repoInit = FakePairRepo(idInit, "Amin")
+        val repoResp = FakePairRepo(idResp, "Reza")
+        val oldKey = PairingCrypto.randomBytes(32)
+        val pairKey = PairingCrypto.randomBytes(32)
+        // Put another rider first to verify multi-peer standby & direct connect work regardless of list order.
+        repoInit.saveRider(idOldFirst, "OldFriend", oldKey, 500L)
+        repoInit.saveRider(idResp, "Reza", pairKey, 1_000L)
+        repoResp.saveRider(idInit, "Amin", pairKey, 1_000L)
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val initTransport = FakeTransport()
+        val respTransport = FakeTransport()
+        val initCtrl = IntercomController(
+            log = IntercomLog(DiagBuffer()),
+            scope = scope,
+            preconditionsProvider = { grantedPreconditions() },
+            startForegroundService = {},
+            pairStore = repoInit,
+            transport = initTransport,
+            nowMonoMs = { System.nanoTime() / 1_000_000L },
+        )
+        val respCtrl = IntercomController(
+            log = IntercomLog(DiagBuffer()),
+            scope = scope,
+            preconditionsProvider = { grantedPreconditions() },
+            startForegroundService = {},
+            pairStore = repoResp,
+            transport = respTransport,
+            nowMonoMs = { System.nanoTime() / 1_000_000L },
+        )
+        initTransport.onSendBytes = { _, bytes -> respCtrl.onBytesReceived("ep-a", bytes) }
+        respTransport.onSendBytes = { _, bytes -> initCtrl.onBytesReceived("ep-b", bytes) }
+
+        try {
+            initCtrl.startStandby()
+            respCtrl.startStandby()
+            assertTrue(initCtrl.state.value.standbyActive)
+
+            // Unknown stranger in standby (not acceptingNewPairs) is hidden; paired Reza appears as Paired.
+            val strangerInfo = PairingCrypto.encodeStandbyEndpointInfo("Stranger", emptyList(), acceptingNewPairs = false)
+            initCtrl.onEndpointFound("ep-stranger", strangerInfo)
+            assertTrue(initCtrl.state.value.visibleRiders.isEmpty())
+
+            val respAdv = respTransport.lastAdvInfo!!
+            initCtrl.onEndpointFound("ep-b", respAdv)
+            val nearby = initCtrl.state.value.visibleRiders
+            assertEquals(1, nearby.size)
+            assertTrue(nearby.first().isPaired)
+            assertEquals("Reza", nearby.first().displayName)
+
+            // Tapping blue Connect initiates direct session with Reza (no password prompt).
+            initCtrl.connectToPairedRider(nearby.first())
+            initCtrl.onServiceForegroundReady()
+            assertTrue(initTransport.requestedEndpoints.contains("ep-b"))
+
+            val authBind = byteArrayOf(11, 22, 33, 44)
+            initCtrl.onConnectionInitiated("ep-b", authBind, false, respAdv)
+            respCtrl.onConnectionInitiated("ep-a", authBind, true, initTransport.lastRequestInfo!!)
+            respCtrl.onServiceForegroundReady()
+            respCtrl.onConnectionResult("ep-a", true)
+            initCtrl.onConnectionResult("ep-b", true)
+
+            val deadline = System.currentTimeMillis() + 2_500L
+            while (System.currentTimeMillis() < deadline &&
+                (initCtrl.state.value.mode != IntercomMode.CONNECTED ||
+                    respCtrl.state.value.mode != IntercomMode.CONNECTED)
+            ) {
+                Thread.sleep(50L)
+            }
+            assertEquals(IntercomMode.CONNECTED, initCtrl.state.value.mode)
+            assertEquals(IntercomMode.CONNECTED, respCtrl.state.value.mode)
+
+            // Ending session on one side notifies the peer cleanly via SessionEnd.
+            initCtrl.endSession()
+            assertEquals(IntercomMode.IDLE, initCtrl.state.value.mode)
+            assertEquals(IntercomMode.IDLE, respCtrl.state.value.mode)
+        } finally {
+            initCtrl.stopStandby()
+            respCtrl.stopStandby()
+            initCtrl.endSession()
+            respCtrl.endSession()
+            scope.cancel()
+        }
+    }
+
     private fun grantedPreconditions() = IntercomPreconditions(
         permissions = listOf(IntercomPermissionItem("android.permission.RECORD_AUDIO", "Mic", "", true)),
         locationEnabled = true,

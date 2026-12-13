@@ -14,6 +14,11 @@ sealed class EndpointAdvertisingPayload {
         override fun equals(other: Any?): Boolean = other is Reconnect && token.contentEquals(other.token)
         override fun hashCode(): Int = token.contentHashCode()
     }
+    data class Standby(
+        val displayName: String,
+        val acceptingNewPairs: Boolean,
+        val tokens: List<ByteArray>,
+    ) : EndpointAdvertisingPayload()
 }
 
 /**
@@ -22,8 +27,10 @@ sealed class EndpointAdvertisingPayload {
  */
 object PairingCrypto {
     const val ENDPOINT_VERSION: Byte = 1
+    const val ENDPOINT_VERSION_V2: Byte = 2
     const val FLAG_RECONNECT: Byte = 0x00
     const val FLAG_VISIBLE: Byte = 0x01
+    const val MAX_ADVERTISED_TOKENS = 10
 
     const val DEVICE_ID_BYTES = 16
     const val NONCE_BYTES = 16
@@ -85,15 +92,64 @@ object PairingCrypto {
         }
     }
 
+    fun encodeStandbyEndpointInfo(
+        displayName: String,
+        pairKeys: List<ByteArray>,
+        acceptingNewPairs: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
+    ): ByteArray {
+        val cleanBytes = displayName.trim().ifEmpty { "Rider" }.take(16).toByteArray(Charsets.UTF_8)
+        val bucket = Math.floorDiv(nowMs, RECONNECT_BUCKET_MS)
+        val count = pairKeys.size.coerceAtMost(MAX_ADVERTISED_TOKENS)
+        val out = ByteArray(4 + cleanBytes.size + count * TOKEN_BYTES)
+        var pos = 0
+        out[pos++] = ENDPOINT_VERSION_V2
+        out[pos++] = if (acceptingNewPairs) FLAG_VISIBLE else FLAG_RECONNECT
+        out[pos++] = cleanBytes.size.toByte()
+        cleanBytes.copyInto(out, destinationOffset = pos)
+        pos += cleanBytes.size
+        out[pos++] = count.toByte()
+        for (i in 0 until count) {
+            val token = computeAdvToken(pairKeys[i], bucket)
+            token.copyInto(out, destinationOffset = pos)
+            pos += TOKEN_BYTES
+        }
+        return out
+    }
+
     fun decodeEndpointInfo(bytes: ByteArray): EndpointAdvertisingPayload? {
-        if (bytes.size < 2 || bytes[0] != ENDPOINT_VERSION) return null
-        val isVisible = (bytes[1].toInt() and 0x01) != 0
-        return if (isVisible) {
-            val name = String(bytes, 2, bytes.size - 2, Charsets.UTF_8).trim().ifEmpty { "Rider" }.take(16)
-            EndpointAdvertisingPayload.Visible(name)
-        } else {
-            if (bytes.size != 2 + TOKEN_BYTES) return null
-            EndpointAdvertisingPayload.Reconnect(bytes.copyOfRange(2, bytes.size))
+        if (bytes.size < 2) return null
+        return when (bytes[0]) {
+            ENDPOINT_VERSION -> {
+                val isVisible = (bytes[1].toInt() and 0x01) != 0
+                if (isVisible) {
+                    val name = String(bytes, 2, bytes.size - 2, Charsets.UTF_8).trim().ifEmpty { "Rider" }.take(16)
+                    EndpointAdvertisingPayload.Visible(name)
+                } else {
+                    if (bytes.size != 2 + TOKEN_BYTES) return null
+                    EndpointAdvertisingPayload.Reconnect(bytes.copyOfRange(2, bytes.size))
+                }
+            }
+            ENDPOINT_VERSION_V2 -> {
+                if (bytes.size < 4) return null
+                val acceptingNew = (bytes[1].toInt() and 0x01) != 0
+                val nameLen = bytes[2].toInt() and 0xFF
+                if (nameLen > 32 || 4 + nameLen > bytes.size) return null
+                val name = if (nameLen == 0) "Rider" else {
+                    String(bytes, 3, nameLen, Charsets.UTF_8).trim().ifEmpty { "Rider" }.take(16)
+                }
+                val tokenCount = bytes[3 + nameLen].toInt() and 0xFF
+                val expectedTotal = 4 + nameLen + tokenCount * TOKEN_BYTES
+                if (bytes.size != expectedTotal) return null
+                val tokens = ArrayList<ByteArray>(tokenCount)
+                var offset = 4 + nameLen
+                for (i in 0 until tokenCount) {
+                    tokens.add(bytes.copyOfRange(offset, offset + TOKEN_BYTES))
+                    offset += TOKEN_BYTES
+                }
+                EndpointAdvertisingPayload.Standby(name, acceptingNew, tokens)
+            }
+            else -> null
         }
     }
 

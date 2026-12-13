@@ -23,7 +23,7 @@ class LinkStateMachineTest {
     }
 
     @Test
-    fun dropsLinkAfter3000MsWithoutHeartbeat() {
+    fun dropsLinkAfter6000MsWithoutHeartbeat() {
         val sm = LinkStateMachine()
         sm.onTransportConnected()
         sm.onHandshakeVerified(1_000L)
@@ -31,12 +31,12 @@ class LinkStateMachineTest {
         sm.onHeartbeatReceived(1_600L)
         assertTrue(sm.isUp)
 
-        assertFalse(sm.evaluateTimeout(4_600L)) // exactly 3000 ms elapsed
+        assertFalse(sm.evaluateTimeout(7_600L)) // exactly 6000 ms elapsed
         assertTrue(sm.isUp)
 
-        assertTrue(sm.evaluateTimeout(4_601L)) // > 3000 ms elapsed -> DOWN
+        assertTrue(sm.evaluateTimeout(7_601L)) // > 6000 ms elapsed -> DOWN
         assertFalse(sm.isUp)
-        assertFalse(sm.evaluateTimeout(5_000L))
+        assertFalse(sm.evaluateTimeout(8_000L))
     }
 
     @Test

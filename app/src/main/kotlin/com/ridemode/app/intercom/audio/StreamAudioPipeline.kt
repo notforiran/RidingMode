@@ -42,6 +42,7 @@ class StreamAudioPipeline(
     private val captureEngine = CaptureEngine(log)
     private val playoutEngine = PlayoutEngine(codec, jitterBuffer)
 
+    private val routeLock = Any()
     private val streamLock = Any()
     private var pipedOut: PipedOutputStream? = null
     private var rxStream: InputStream? = null
@@ -52,13 +53,13 @@ class StreamAudioPipeline(
     @Volatile private var pausedForCall = false
     @Volatile private var muted = false
 
-    fun ensurePlayoutReady(): Boolean {
+    fun ensurePlayoutReady(): Boolean = synchronized(routeLock) {
         if (!routeAcquired) {
-            if (!routeManager.acquireRoute()) return false
+            if (!routeManager.acquireRoute()) return@synchronized false
             routeAcquired = true
         }
         playoutEngine.start()
-        return true
+        true
     }
 
     fun startTxStream(
@@ -66,7 +67,7 @@ class StreamAudioPipeline(
         onStreamError: () -> Unit,
     ) {
         stopTxOnly()
-        val pIn = PipedInputStream(16_384)
+        val pIn = PipedInputStream(65_536)
         val pOut = PipedOutputStream(pIn)
         synchronized(streamLock) {
             pipedOut = pOut
@@ -138,21 +139,27 @@ class StreamAudioPipeline(
         captureEngine.stop()
         playoutEngine.stop()
         jitterBuffer.reset()
-        if (routeAcquired) {
-            routeManager.releaseRoute()
-            routeAcquired = false
+        synchronized(routeLock) {
+            if (routeAcquired) {
+                routeManager.releaseRoute()
+                routeAcquired = false
+            }
         }
     }
 
     fun resumeAfterCall(onStreamError: () -> Unit): Boolean {
         pausedForCall = false
-        if (!routeManager.acquireRoute()) {
-            return false
+        synchronized(routeLock) {
+            if (!routeAcquired) {
+                if (!routeManager.acquireRoute()) {
+                    return false
+                }
+                routeAcquired = true
+            }
+            codec.reset()
+            jitterBuffer.reset()
+            playoutEngine.start()
         }
-        routeAcquired = true
-        codec.reset()
-        jitterBuffer.reset()
-        playoutEngine.start()
         val hasTx = synchronized(streamLock) { pipedOut != null }
         if (hasTx) {
             captureEngine.setMuted(muted)
@@ -190,9 +197,11 @@ class StreamAudioPipeline(
         playoutEngine.stop()
         jitterBuffer.reset()
         codec.reset()
-        if (routeAcquired) {
-            routeManager.releaseRoute()
-            routeAcquired = false
+        synchronized(routeLock) {
+            if (routeAcquired) {
+                routeManager.releaseRoute()
+                routeAcquired = false
+            }
         }
     }
 

@@ -82,6 +82,7 @@ sealed class ControlMessage {
     data class Ping(val seq: Int, val sentMonoMs: Long) : ControlMessage()
     data class Pong(val seq: Int, val echoMonoMs: Long) : ControlMessage()
     data class MuteState(val muted: Boolean) : ControlMessage()
+    data object SessionEnd : ControlMessage()
 }
 
 /**
@@ -96,6 +97,7 @@ object ControlProtocol {
     private const val TAG_PING: Byte = 0x11
     private const val TAG_PONG: Byte = 0x12
     private const val TAG_MUTE: Byte = 0x13
+    private const val TAG_SESSION_END: Byte = 0x14
 
     private const val MODE_PAIR: Byte = 'P'.code.toByte()
     private const val MODE_RECONNECT: Byte = 'R'.code.toByte()
@@ -158,6 +160,7 @@ object ControlProtocol {
             .putLong(msg.echoMonoMs)
             .array()
         is ControlMessage.MuteState -> byteArrayOf(TAG_MUTE, if (msg.muted) 1 else 0)
+        ControlMessage.SessionEnd -> byteArrayOf(TAG_SESSION_END)
     }
 
     fun decode(bytes: ByteArray): ControlMessage? {
@@ -214,6 +217,10 @@ object ControlProtocol {
             TAG_MUTE -> {
                 if (buf.remaining() != 1) return null
                 ControlMessage.MuteState(buf.get() != 0.toByte())
+            }
+            TAG_SESSION_END -> {
+                if (buf.remaining() != 0) return null
+                ControlMessage.SessionEnd
             }
             else -> null
         }
