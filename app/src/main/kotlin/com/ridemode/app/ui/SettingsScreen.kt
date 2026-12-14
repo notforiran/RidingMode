@@ -39,6 +39,7 @@ import com.ridemode.app.phone.ContactEntry
 import com.ridemode.app.settings.CallVoiceCapability
 import com.ridemode.app.settings.DefaultSimMode
 import com.ridemode.app.settings.InputSource
+import com.ridemode.app.settings.IntercomAudioOutput
 import com.ridemode.app.settings.RideSettings
 
 @Composable
@@ -50,6 +51,7 @@ fun SettingsScreen(
     isInCall: Boolean,
     onBack: () -> Unit,
     onInputSourceChange: (InputSource) -> Unit,
+    onIntercomAudioOutputChange: (IntercomAudioOutput) -> Unit,
     onSimModeChange: (DefaultSimMode) -> Unit,
     onPlayerChange: (String?) -> Unit,
     onToggleNotifApp: (String, Boolean) -> Unit,
@@ -96,6 +98,35 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     RadioButton(selected = settings.inputSource == src, onClick = { onInputSourceChange(src) })
+                    Text(label, color = RideColors.TextPrimary, fontSize = 14.sp)
+                }
+            }
+        }
+
+        // 2. Intercom Audio Output Source (aligned with Audio Input Source)
+        SectionCard("Audio Output Source (Intercom)") {
+            Text(
+                "Controls where Rider Intercom plays incoming voice (also switchable live inside Intercom).",
+                color = RideColors.TextSecondary,
+                fontSize = 12.sp,
+            )
+            IntercomAudioOutput.entries.forEach { out ->
+                val label = when (out) {
+                    IntercomAudioOutput.AUTO -> "Auto (Bluetooth earbuds when connected — Phone speaker otherwise)"
+                    IntercomAudioOutput.BLUETOOTH -> "Always Bluetooth earbuds (AirPods / headset)"
+                    IntercomAudioOutput.PHONE_SPEAKER -> "Phone speaker only (loudspeaker)"
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { onIntercomAudioOutputChange(out) }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(
+                        selected = settings.intercomAudioOutput == out,
+                        onClick = { onIntercomAudioOutputChange(out) },
+                    )
                     Text(label, color = RideColors.TextPrimary, fontSize = 14.sp)
                 }
             }

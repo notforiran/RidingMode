@@ -77,14 +77,23 @@ object IntercomPermissions {
 
         val am = context.getSystemService(AudioManager::class.java)
         val earbudsOn = try {
+            val outputs = am?.getDevices(AudioManager.GET_DEVICES_OUTPUTS).orEmpty()
+            val hasA2dpOrWired = outputs.any {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 am?.availableCommunicationDevices?.any {
-                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
-                } == true
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                } == true || hasA2dpOrWired
             } else {
-                am?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.any {
-                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
-                } == true
+                hasA2dpOrWired
             }
         } catch (_: Exception) {
             false

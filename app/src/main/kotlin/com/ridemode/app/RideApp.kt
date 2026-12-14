@@ -52,6 +52,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -228,7 +230,11 @@ class RideApp : Application() {
         val intercomLog = IntercomLog(sink)
         val intercomRouteManager = AudioRouteManager(this, intercomLog)
         val loopbackTester = LoopbackTester(intercomRouteManager, intercomLog, appScope)
-        val streamPipeline = com.ridemode.app.intercom.audio.StreamAudioPipeline(intercomRouteManager, intercomLog)
+        val streamPipeline = com.ridemode.app.intercom.audio.StreamAudioPipeline(
+            routeManager = intercomRouteManager,
+            log = intercomLog,
+            inputSourceProvider = { settingsFlow.value.inputSource },
+        )
         val pairStore = com.ridemode.app.intercom.security.PairStore(this)
         val nearbyTransport = com.ridemode.app.intercom.net.NearbyTransport(this)
         val callObserver = IntercomCallObserver(this)
@@ -274,7 +280,19 @@ class RideApp : Application() {
             transport = nearbyTransport,
             audioPipeline = streamPipeline,
             systemBridge = systemBridge,
+            initialAudioOutput = settingsFlow.value.intercomAudioOutput,
+            onPersistAudioOutput = { out -> appScope.launch { settingsRepo.setIntercomAudioOutput(out) } },
         )
+        appScope.launch {
+            settingsFlow
+                .map { it.intercomAudioOutput }
+                .distinctUntilChanged()
+                .collect { out ->
+                    if (intercomController.state.value.audioOutput != out) {
+                        intercomController.setAudioOutput(out, persist = false)
+                    }
+                }
+        }
 
         graph = AppGraph(
             diag = buffer,

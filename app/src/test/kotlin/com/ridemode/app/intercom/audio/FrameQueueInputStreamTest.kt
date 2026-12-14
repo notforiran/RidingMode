@@ -52,4 +52,18 @@ class FrameQueueInputStreamTest {
         stream.close()
         assertEquals(-1, stream.read())
     }
+
+    @Test
+    fun coalescesMultipleQueuedFramesIntoSingleRead() {
+        val stream = FrameQueueInputStream(capacityFrames = 8)
+        assertTrue(stream.offerFrame(byteArrayOf(1, 2, 3)))
+        assertTrue(stream.offerFrame(byteArrayOf(4, 5)))
+        assertTrue(stream.offerFrame(byteArrayOf(6, 7, 8, 9)))
+
+        val buf = ByteArray(16)
+        val n = stream.read(buf, 0, buf.size)
+        assertEquals(9, n)
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 9), buf.copyOf(n))
+        stream.close()
+    }
 }

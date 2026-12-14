@@ -219,7 +219,13 @@ class NearbyTransport(context: Context) : IntercomTransport {
     ) {
         client.requestConnection(localEndpointInfo, remoteEndpointId, connectionLifecycleCallback)
             .addOnSuccessListener { onResult(true) }
-            .addOnFailureListener { onResult(false) }
+            .addOnFailureListener { err ->
+                val code = (err as? ApiException)?.statusCode
+                if (code == ConnectionsStatusCodes.STATUS_ALREADY_CONNECTED_TO_ENDPOINT) {
+                    client.disconnectFromEndpoint(remoteEndpointId)
+                }
+                onResult(false)
+            }
     }
 
     override fun acceptConnection(endpointId: String) {

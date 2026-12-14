@@ -1,5 +1,7 @@
 package com.ridemode.app.intercom.core
 
+import com.ridemode.app.settings.IntercomAudioOutput
+
 enum class IntercomMode {
     IDLE,
     VISIBLE,
@@ -61,6 +63,8 @@ data class IntercomState(
     val lastRttMs: Long? = null,
     val error: IntercomErrorReason? = null,
     val loopbackActive: Boolean = false,
+    val audioOutput: IntercomAudioOutput = IntercomAudioOutput.AUTO,
+    val activeOutputLabel: String = "Auto",
 ) {
     val isSessionActive: Boolean
         get() = mode == IntercomMode.CONNECTED ||

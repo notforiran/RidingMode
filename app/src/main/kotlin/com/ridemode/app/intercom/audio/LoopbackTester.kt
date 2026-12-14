@@ -40,11 +40,13 @@ class LoopbackTester(
                 onUnderrun = { log.event(DiagCode.INTERCOM_JITTER_UNDERRUN) },
             )
             val play = PlayoutEngine(codec, jitter)
-            val cap = CaptureEngine(log)
+            val cap = CaptureEngine(log) { routeManager.findConnectedInputDevice() }
             playout = play
             capture = cap
             delayScheduler = Executors.newSingleThreadScheduledExecutor()
 
+            val target = routeManager.currentPlayoutTarget()
+            play.applyOutputTarget(target.device, target.useMediaUsage)
             play.start()
             play.enqueueTone(IntercomTone.CONNECT)
             cap.start(

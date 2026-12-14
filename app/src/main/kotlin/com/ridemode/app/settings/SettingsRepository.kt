@@ -20,6 +20,7 @@ class SettingsRepository(private val context: Context) {
     private object Keys {
         val INPUT_SOURCE = stringPreferencesKey("input_source")
         val INPUT_SOURCE_SCHEMA = intPreferencesKey("input_source_schema")
+        val INTERCOM_AUDIO_OUTPUT = stringPreferencesKey("intercom_audio_output")
         val DEFAULT_SIM = stringPreferencesKey("default_sim")
         val DEFAULT_PLAYER = stringPreferencesKey("default_player_pkg")
         val NOTIF_APPS = stringSetPreferencesKey("notif_apps")
@@ -39,6 +40,9 @@ class SettingsRepository(private val context: Context) {
         }
         RideSettings(
             inputSource = resolvedSource,
+            intercomAudioOutput = prefs[Keys.INTERCOM_AUDIO_OUTPUT]?.let {
+                runCatching { IntercomAudioOutput.valueOf(it) }.getOrNull()
+            } ?: IntercomAudioOutput.AUTO,
             defaultSimMode = prefs[Keys.DEFAULT_SIM]?.let { runCatching { DefaultSimMode.valueOf(it) }.getOrNull() }
                 ?: DefaultSimMode.ASK,
             defaultPlayerPackage = prefs[Keys.DEFAULT_PLAYER]?.takeIf { it.isNotBlank() },
@@ -55,6 +59,12 @@ class SettingsRepository(private val context: Context) {
         context.rideSettingsDataStore.edit {
             it[Keys.INPUT_SOURCE] = source.name
             it[Keys.INPUT_SOURCE_SCHEMA] = 3
+        }
+    }
+
+    suspend fun setIntercomAudioOutput(output: IntercomAudioOutput) {
+        context.rideSettingsDataStore.edit {
+            it[Keys.INTERCOM_AUDIO_OUTPUT] = output.name
         }
     }
 

@@ -7,6 +7,7 @@ import com.ridemode.app.intercom.audio.IntercomTone
 import com.ridemode.app.intercom.audio.LoopbackTester
 import com.ridemode.app.intercom.audio.StreamAudioPipeline
 import com.ridemode.app.intercom.diag.IntercomLog
+import com.ridemode.app.settings.IntercomAudioOutput
 import com.ridemode.app.intercom.net.ControlMessage
 import com.ridemode.app.intercom.net.ControlProtocol
 import com.ridemode.app.intercom.net.IntercomTransport
@@ -59,12 +60,16 @@ class IntercomController(
     private val audioPipeline: StreamAudioPipeline? = null,
     private val systemBridge: IntercomSystemBridge = object : IntercomSystemBridge {},
     private val nowMonoMs: () -> Long = { SystemClock.elapsedRealtime() },
+    initialAudioOutput: IntercomAudioOutput = IntercomAudioOutput.AUTO,
+    private val onPersistAudioOutput: (IntercomAudioOutput) -> Unit = {},
 ) : TransportListener {
 
     private val _state = MutableStateFlow(
         IntercomState(
             displayName = pairStore?.displayName() ?: "Rider-0000",
             pairedRiders = pairStore?.listRiders() ?: emptyList(),
+            audioOutput = initialAudioOutput,
+            activeOutputLabel = audioPipeline?.resolveOutputLabel(initialAudioOutput) ?: "Auto",
         ),
     )
     val state: StateFlow<IntercomState> = _state.asStateFlow()
@@ -83,6 +88,7 @@ class IntercomController(
     private var toneArbiterJob: Job? = null
     private var delayedStopJob: Job? = null
     private var txRecoveryJob: Job? = null
+    private var headsetSwitchJob: Job? = null
 
     private var pendingHostPassword: CharArray? = null
     private val peerLockouts = ConcurrentHashMap<String, LockoutRecord>()
@@ -96,13 +102,58 @@ class IntercomController(
     @Volatile private var activeEndpointId: String? = null
     @Volatile private var activeReconnectAttempt: ReconnectAttempt? = null
     @Volatile private var reconnectFailureStreak: Int = 0
+    @Volatile private var consecutiveHighRttCount: Int = 0
+    @Volatile private var lastCongestionFlushMonoMs: Long = 0L
     @Volatile private var isSessionRunning: Boolean = false
     @Volatile private var assistantWasActive: Boolean = false
     @Volatile private var musicWasPlayingBeforeSession: Boolean = false
     @Volatile private var pendingAssistantRestore: Boolean = false
 
     init {
+        audioPipeline?.setOutputMode(initialAudioOutput)
         transport?.setListener(this)
+    }
+
+    fun setAudioOutput(output: IntercomAudioOutput, persist: Boolean = true) {
+        if (persist) {
+            onPersistAudioOutput(output)
+        }
+        audioPipeline?.setOutputMode(output)
+        val previewLabel = audioPipeline?.resolveOutputLabel(output) ?: when (output) {
+            IntercomAudioOutput.AUTO -> "Auto"
+            IntercomAudioOutput.BLUETOOTH -> "Bluetooth earbuds"
+            IntercomAudioOutput.PHONE_SPEAKER -> "Phone speaker"
+        }
+        _state.update { s ->
+            val clearErr = if (!isSessionRunning && output != IntercomAudioOutput.BLUETOOTH &&
+                (s.error == IntercomErrorReason.EARBUDS_NOT_CONNECTED || s.error == IntercomErrorReason.AUDIO_ROUTE_FAILED)
+            ) null else s.error
+            s.copy(
+                audioOutput = output,
+                activeOutputLabel = previewLabel,
+                error = clearErr,
+            )
+        }
+        if (isSessionRunning && !_state.value.pausedForCall) {
+            headsetSwitchJob?.cancel()
+            headsetSwitchJob = scope.launch(Dispatchers.IO) {
+                val ok = audioPipeline?.switchOutputModeLive(output) {
+                    onAudioStreamFailure()
+                } ?: true
+                if (!isSessionRunning) return@launch
+                if (ok) {
+                    val resolvedLabel = audioPipeline?.resolveOutputLabel(output) ?: previewLabel
+                    _state.update { s ->
+                        val clearErr = if (s.error == IntercomErrorReason.EARBUDS_NOT_CONNECTED ||
+                            s.error == IntercomErrorReason.AUDIO_ROUTE_FAILED
+                        ) null else s.error
+                        s.copy(activeOutputLabel = resolvedLabel, error = clearErr)
+                    }
+                } else {
+                    _state.update { it.copy(error = IntercomErrorReason.EARBUDS_NOT_CONNECTED) }
+                }
+            }
+        }
     }
 
     fun setDisplayName(name: String) {
@@ -333,7 +384,8 @@ class IntercomController(
             _state.update { it.copy(authFeedback = "Pairing info not found — tap 'Make me visible' to pair") }
             return
         }
-        val err = preconditionsProvider().firstBlockingError(requireEarbuds = true)
+        val requireEarbuds = (_state.value.audioOutput == IntercomAudioOutput.BLUETOOTH)
+        val err = preconditionsProvider().firstBlockingError(requireEarbuds = requireEarbuds)
         if (err != null) {
             PairingCrypto.wipe(storedPeer.pairKey)
             reportError(err)
@@ -344,11 +396,20 @@ class IntercomController(
         delayedStopJob = null
         standbyBucketJob?.cancel()
         standbyBucketJob = null
+        headsetSwitchJob?.cancel()
+        headsetSwitchJob = null
         cancelAllPairingState()
         clearPendingRxStreams()
         supersededEndpointIds.clear()
         transport?.stopDiscovery()
-        transport?.stopAdvertising()
+
+        val isStdInitiator = PairingCrypto.isInitiator(pairStore?.deviceIdHex().orEmpty(), storedPeer.peerIdHex)
+        if (isStdInitiator) {
+            transport?.stopAdvertising()
+        } else {
+            // Keep Reconnect advertising active so simultaneous Connect taps don't deadlock.
+            transport?.startAdvertising(PairingCrypto.encodeReconnectEndpointInfo(storedPeer.pairKey))
+        }
 
         pendingAssistantRestore = false
         musicWasPlayingBeforeSession = systemBridge.isMusicPlaying()
@@ -360,6 +421,8 @@ class IntercomController(
         isSessionRunning = true
         sessionTargetPeer = storedPeer
         reconnectFailureStreak = 0
+        consecutiveHighRttCount = 0
+        lastCongestionFlushMonoMs = 0L
         activeEndpointId = null
         linkStateMachine.reset()
         toneArbiter.reset()
@@ -395,7 +458,7 @@ class IntercomController(
         val advInfo = buildStandbyEndpointInfo(acceptingNewPairs = false)
         transport?.requestConnection(advInfo, rider.endpointId) { ok ->
             if (!ok && isSessionRunning && activeReconnectAttempt?.endpointId == rider.endpointId) {
-                handleSessionLinkDown()
+                handleSessionLinkDown(immediateRetry = true)
             }
         }
     }
@@ -468,7 +531,8 @@ class IntercomController(
             PairingCrypto.wipe(target.pairKey)
             return
         }
-        val err = preconditionsProvider().firstBlockingError(requireEarbuds = true)
+        val requireEarbuds = (_state.value.audioOutput == IntercomAudioOutput.BLUETOOTH)
+        val err = preconditionsProvider().firstBlockingError(requireEarbuds = requireEarbuds)
         if (err != null) {
             PairingCrypto.wipe(target.pairKey)
             reportError(err)
@@ -555,6 +619,9 @@ class IntercomController(
                 reportError(IntercomErrorReason.AUDIO_ROUTE_FAILED)
                 return@launch
             }
+            audioPipeline?.resolveOutputLabel()?.let { resolved ->
+                _state.update { it.copy(activeOutputLabel = resolved) }
+            }
         }
     }
 
@@ -616,6 +683,20 @@ class IntercomController(
 
     private fun onHeadsetDisconnectedDuringSession() {
         if (!isSessionRunning || _state.value.pausedForCall) return
+        val outMode = _state.value.audioOutput
+        if (outMode == IntercomAudioOutput.PHONE_SPEAKER) return
+        if (outMode == IntercomAudioOutput.AUTO) {
+            headsetSwitchJob?.cancel()
+            headsetSwitchJob = scope.launch(Dispatchers.IO) {
+                delay(200L)
+                if (!isSessionRunning || _state.value.pausedForCall) return@launch
+                if (audioPipeline?.switchOutputModeLive(IntercomAudioOutput.AUTO) { onAudioStreamFailure() } == true) {
+                    val resolved = audioPipeline.resolveOutputLabel(IntercomAudioOutput.AUTO)
+                    _state.update { it.copy(activeOutputLabel = resolved, error = null) }
+                }
+            }
+            return
+        }
         audioPipeline?.pauseForCall()
         _state.update { it.copy(error = IntercomErrorReason.EARBUDS_NOT_CONNECTED) }
         log.event(DiagCode.INTERCOM_ROUTE_ERROR, Outcome.REJECTED)
@@ -623,14 +704,26 @@ class IntercomController(
 
     private fun onHeadsetReconnectedDuringSession() {
         if (!isSessionRunning || _state.value.pausedForCall) return
-        if (_state.value.error != IntercomErrorReason.EARBUDS_NOT_CONNECTED) return
-        scope.launch(Dispatchers.IO) {
+        val outMode = _state.value.audioOutput
+        if (outMode == IntercomAudioOutput.PHONE_SPEAKER) return
+        val needsRecoverFromErr = (_state.value.error == IntercomErrorReason.EARBUDS_NOT_CONNECTED)
+        val canUpgradeAutoToBt = (outMode == IntercomAudioOutput.AUTO &&
+            audioPipeline?.routeManager?.currentPlayoutTarget()?.isBluetoothComm != true)
+        if (!needsRecoverFromErr && !canUpgradeAutoToBt) return
+
+        headsetSwitchJob?.cancel()
+        headsetSwitchJob = scope.launch(Dispatchers.IO) {
             delay(350L)
             if (!isSessionRunning || _state.value.pausedForCall) return@launch
-            val ok = audioPipeline?.resumeAfterCall { onAudioStreamFailure() } ?: true
-            if (ok) {
-                _state.update { it.copy(error = null) }
-                if (linkStateMachine.handshakeOk) {
+            val ok = if (needsRecoverFromErr) {
+                audioPipeline?.resumeAfterCall { onAudioStreamFailure() } ?: true
+            } else {
+                audioPipeline?.switchOutputModeLive(IntercomAudioOutput.AUTO) { onAudioStreamFailure() } ?: true
+            }
+            if (ok && isSessionRunning) {
+                val resolved = audioPipeline?.resolveOutputLabel(outMode) ?: _state.value.activeOutputLabel
+                _state.update { it.copy(error = null, activeOutputLabel = resolved) }
+                if (needsRecoverFromErr && linkStateMachine.handshakeOk) {
                     activeEndpointId?.let { ep -> scheduleTxStreamRecovery(ep) }
                 }
             }
@@ -688,6 +781,8 @@ class IntercomController(
         toneArbiterJob = null
         txRecoveryJob?.cancel()
         txRecoveryJob = null
+        headsetSwitchJob?.cancel()
+        headsetSwitchJob = null
         supersededEndpointIds.clear()
 
         systemBridge.stopCallObserver()
@@ -698,6 +793,8 @@ class IntercomController(
         clearPendingRxStreams()
         activeEndpointId = null
         activeReconnectAttempt = null
+        consecutiveHighRttCount = 0
+        lastCongestionFlushMonoMs = 0L
         sessionTargetPeer?.let { PairingCrypto.wipe(it.pairKey) }
         sessionTargetPeer = null
 
@@ -720,6 +817,7 @@ class IntercomController(
         _state.update {
             it.copy(
                 mode = IntercomMode.IDLE,
+                visibleRiders = emptyList(),
                 activePeerName = null,
                 hasEverConnected = false,
                 sessionStartedAtMonoMs = null,
@@ -729,6 +827,7 @@ class IntercomController(
                 pausedForCall = false,
                 lastRttMs = null,
                 error = null,
+                activeOutputLabel = audioPipeline?.resolveOutputLabel(it.audioOutput) ?: it.activeOutputLabel,
             )
         }
         if (wasRunning) {
@@ -961,7 +1060,8 @@ class IntercomController(
                     transport?.rejectConnection(endpointId)
                     return
                 }
-                val err = preconditionsProvider().firstBlockingError(requireEarbuds = true)
+                val requireEarbuds = (_state.value.audioOutput == IntercomAudioOutput.BLUETOOTH)
+                val err = preconditionsProvider().firstBlockingError(requireEarbuds = requireEarbuds)
                 if (err != null) {
                     val peerLabel = matched.peerName
                     PairingCrypto.wipe(matched.pairKey)
@@ -1069,7 +1169,8 @@ class IntercomController(
         val rec = activeReconnectAttempt
         if (isSessionRunning && rec != null && rec.endpointId == endpointId) {
             if (!success) {
-                handleSessionLinkDown()
+                val immediate = !_state.value.hasEverConnected && reconnectFailureStreak == 0
+                handleSessionLinkDown(immediateRetry = immediate)
                 return
             }
             // Mark activeEndpointId immediately so early RX streams can be buffered cleanly until handshakeOk.
@@ -1162,9 +1263,28 @@ class IntercomController(
             is ControlMessage.Pong -> {
                 if (isSessionRunning && endpointId == activeEndpointId) {
                     linkStateMachine.onControlTrafficReceived(nowMonoMs())
-                    val rtt = (nowMonoMs() - msg.echoMonoMs).coerceAtLeast(0L)
+                    val now = nowMonoMs()
+                    val rtt = (now - msg.echoMonoMs).coerceAtLeast(0L)
                     _state.update { it.copy(lastRttMs = rtt) }
                     log.event(DiagCode.INTERCOM_PING_RTT, Outcome.OK, rtt)
+
+                    if (rtt > SEVERE_RTT_THRESHOLD_MS) {
+                        consecutiveHighRttCount++
+                        if (consecutiveHighRttCount >= SEVERE_RTT_CONSECUTIVE_LIMIT) {
+                            consecutiveHighRttCount = 0
+                            onLinkLostTransition()
+                            handleSessionLinkDown()
+                        }
+                    } else {
+                        consecutiveHighRttCount = 0
+                        if (rtt > CONGESTION_FLUSH_RTT_MS &&
+                            now - lastCongestionFlushMonoMs >= CONGESTION_FLUSH_COOLDOWN_MS &&
+                            !_state.value.pausedForCall
+                        ) {
+                            lastCongestionFlushMonoMs = now
+                            scheduleTxStreamRecovery(endpointId)
+                        }
+                    }
                 }
             }
             is ControlMessage.MuteState -> {
@@ -1255,6 +1375,7 @@ class IntercomController(
 
     private fun onLinkUpTransition() {
         reconnectFailureStreak = 0
+        consecutiveHighRttCount = 0
         log.event(DiagCode.INTERCOM_LINK_UP)
         _state.update {
             it.copy(
@@ -1319,7 +1440,7 @@ class IntercomController(
         }
     }
 
-    private fun handleSessionLinkDown() {
+    private fun handleSessionLinkDown(immediateRetry: Boolean = false) {
         if (!isSessionRunning) return
         reconnectAuthTimeoutJob?.cancel()
         reconnectAuthTimeoutJob = null
@@ -1333,6 +1454,8 @@ class IntercomController(
         clearPendingRxStreams()
         activeEndpointId = null
         activeReconnectAttempt = null
+        consecutiveHighRttCount = 0
+        lastCongestionFlushMonoMs = 0L
         linkStateMachine.reset()
         audioPipeline?.stopStreamsKeepPlayout()
         transport?.stopAllEndpoints()
@@ -1347,16 +1470,17 @@ class IntercomController(
                 lastRttMs = null,
             )
         }
-        scheduleReconnectSearch(immediate = false)
+        scheduleReconnectSearch(immediate = immediateRetry)
     }
 
     private fun startReconnectAuthWatchdog(endpointId: String) {
         reconnectAuthTimeoutJob?.cancel()
         reconnectAuthTimeoutJob = scope.launch {
-            delay(8_000L)
+            delay(5_000L)
             if (isSessionRunning && !linkStateMachine.handshakeOk && activeReconnectAttempt?.endpointId == endpointId) {
                 log.event(DiagCode.INTERCOM_RECONNECT_ATTEMPT, Outcome.REJECTED)
-                handleSessionLinkDown()
+                val immediate = !_state.value.hasEverConnected && reconnectFailureStreak == 0
+                handleSessionLinkDown(immediateRetry = immediate)
             }
         }
     }
@@ -1424,7 +1548,7 @@ class IntercomController(
         if (!standbyRequestedByUi || isSessionRunning) return
         standbyBucketJob?.cancel()
         standbyBucketJob = scope.launch {
-            delay(250L)
+            delay(500L)
             if (standbyRequestedByUi && !isSessionRunning && _state.value.mode == IntercomMode.IDLE) {
                 startStandby()
             }
@@ -1926,6 +2050,11 @@ class IntercomController(
     }
 
     companion object {
+        private const val SEVERE_RTT_THRESHOLD_MS = 5_000L
+        private const val SEVERE_RTT_CONSECUTIVE_LIMIT = 3
+        private const val CONGESTION_FLUSH_RTT_MS = 2_500L
+        private const val CONGESTION_FLUSH_COOLDOWN_MS = 10_000L
+
         fun backoffMillisForAttempt(attemptIndex: Int): Long = when (attemptIndex) {
             0 -> 1_000L
             1 -> 2_000L

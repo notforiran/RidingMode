@@ -28,12 +28,22 @@ enum class InputSource {
     }
 }
 
+enum class IntercomAudioOutput {
+    /** Auto (default): Bluetooth / wired headset when connected, otherwise Phone speaker. */
+    AUTO,
+    /** Bluetooth earbuds (AirPods / SCO / BLE / A2DP). */
+    BLUETOOTH,
+    /** Phone speaker (loudspeaker). */
+    PHONE_SPEAKER,
+}
+
 enum class DefaultSimMode { ASK, SIM_1, SIM_2 }
 
 enum class CallVoiceCapability { UNKNOWN, SUPPORTED, UNSUPPORTED }
 
 data class RideSettings(
     val inputSource: InputSource = InputSource.AUTO,
+    val intercomAudioOutput: IntercomAudioOutput = IntercomAudioOutput.AUTO,
     val defaultSimMode: DefaultSimMode = DefaultSimMode.ASK,
     val defaultPlayerPackage: String? = null,
     val selectedNotificationApps: Set<String> = emptySet(),

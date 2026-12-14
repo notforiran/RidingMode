@@ -1,6 +1,7 @@
 package com.ridemode.app.intercom.audio
 
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.Process
@@ -18,6 +19,12 @@ class PlayoutEngine(
     private val running = AtomicBoolean(false)
     private var worker: Thread? = null
 
+    private val trackLock = Any()
+    @Volatile private var activeTrack: AudioTrack? = null
+    @Volatile private var targetDevice: AudioDeviceInfo? = null
+    @Volatile private var targetUseMediaUsage: Boolean = false
+    @Volatile private var activeUseMediaUsage: Boolean = false
+
     private val toneLock = Any()
     private val pendingToneSamples = ArrayDeque<Short>()
 
@@ -32,6 +39,28 @@ class PlayoutEngine(
         synchronized(toneLock) { pendingToneSamples.clear() }
     }
 
+    /**
+     * Updates the preferred output [AudioDeviceInfo] and audio usage.
+     * If playout is already running with the same usage, applies `preferredDevice` live without restart;
+     * if usage changed (e.g. SCO voice <-> A2DP media), restarts the AudioTrack cleanly.
+     */
+    fun applyOutputTarget(device: AudioDeviceInfo?, useMediaUsage: Boolean, onError: () -> Unit = {}) {
+        val needRestart = running.get() && (useMediaUsage != activeUseMediaUsage)
+        targetDevice = device
+        targetUseMediaUsage = useMediaUsage
+        if (needRestart) {
+            stopKeepingTones()
+            start(onError)
+        } else {
+            synchronized(trackLock) {
+                try {
+                    activeTrack?.preferredDevice = device
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
     fun start(onError: () -> Unit = {}) {
         if (!running.compareAndSet(false, true)) return
         worker = Thread({
@@ -41,6 +70,11 @@ class PlayoutEngine(
     }
 
     fun stop() {
+        stopKeepingTones()
+        clearTones()
+    }
+
+    private fun stopKeepingTones() {
         running.set(false)
         worker?.let { t ->
             try {
@@ -49,7 +83,6 @@ class PlayoutEngine(
             }
         }
         worker = null
-        clearTones()
     }
 
     private fun runPlayoutLoop(onError: () -> Unit) {
@@ -61,8 +94,10 @@ class PlayoutEngine(
             AudioFormat.ENCODING_PCM_16BIT,
         )
         val bufBytes = maxOf(minBytes, frameSamples * 2 * 4)
+        val useMedia = targetUseMediaUsage
+        activeUseMediaUsage = useMedia
         val attrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            .setUsage(if (useMedia) AudioAttributes.USAGE_MEDIA else AudioAttributes.USAGE_VOICE_COMMUNICATION)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
         val format = AudioFormat.Builder()
@@ -89,6 +124,16 @@ class PlayoutEngine(
             running.set(false)
             onError()
             return
+        }
+
+        targetDevice?.let { dev ->
+            try {
+                track.preferredDevice = dev
+            } catch (_: Exception) {
+            }
+        }
+        synchronized(trackLock) {
+            activeTrack = track
         }
 
         val mixBuf = ShortArray(frameSamples)
@@ -121,6 +166,9 @@ class PlayoutEngine(
         } catch (_: Exception) {
             if (running.get()) onError()
         } finally {
+            synchronized(trackLock) {
+                if (activeTrack === track) activeTrack = null
+            }
             try { track.stop() } catch (_: Exception) { }
             try { track.release() } catch (_: Exception) { }
         }

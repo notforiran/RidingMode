@@ -3,6 +3,7 @@ package com.ridemode.app.intercom.ui
 import com.ridemode.app.intercom.core.IntercomController
 import com.ridemode.app.intercom.core.IntercomState
 import com.ridemode.app.intercom.core.VisibleRider
+import com.ridemode.app.settings.IntercomAudioOutput
 import kotlinx.coroutines.flow.StateFlow
 
 /** Thin state-only UI holder delegating all actions to [IntercomController]. */
@@ -23,6 +24,7 @@ class IntercomViewModel(private val controller: IntercomController) {
     fun forgetRider(peerIdHex: String) = controller.forgetRider(peerIdHex)
     fun startSession() = controller.startSession()
     fun toggleMute() = controller.toggleMute()
+    fun setAudioOutput(output: IntercomAudioOutput) = controller.setAudioOutput(output)
     fun endSession() = controller.endSession()
     fun toggleLoopbackDebug() = controller.toggleLoopbackDebug()
     fun clearError() = controller.clearError()

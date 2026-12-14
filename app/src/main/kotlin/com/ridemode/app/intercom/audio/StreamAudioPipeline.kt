@@ -4,6 +4,8 @@ import android.os.SystemClock
 import com.ridemode.app.diagnostics.DiagCode
 import com.ridemode.app.diagnostics.Outcome
 import com.ridemode.app.intercom.diag.IntercomLog
+import com.ridemode.app.settings.InputSource
+import com.ridemode.app.settings.IntercomAudioOutput
 import java.io.InputStream
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
@@ -11,7 +13,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Non-blocking, thread-independent [InputStream] backed by a bounded frame queue.
  * Avoids [java.io.PipedInputStream]'s 1s polling and "Write end dead" exceptions across
- * CaptureEngine stop/restart cycles, and drops oldest frames on congestion so voice stays real-time.
+ * CaptureEngine stop/restart cycles, coalesces queued frames on read to cut Nearby framing
+ * overhead, and drops oldest frames on congestion so voice stays real-time.
  */
 internal class FrameQueueInputStream(
     capacityFrames: Int = 30,
@@ -45,29 +48,41 @@ internal class FrameQueueInputStream(
         }
         if (len == 0) return 0
 
-        var chunk = currentChunk
-        while (chunk == null || currentPos >= chunk.size) {
-            if (closed.get()) return -1
-            val next = try {
-                queue.take()
-            } catch (_: InterruptedException) {
-                return -1
+        var totalCopied = 0
+        while (totalCopied < len) {
+            var chunk = currentChunk
+            if (chunk == null || currentPos >= chunk.size) {
+                if (closed.get()) {
+                    return if (totalCopied > 0) totalCopied else -1
+                }
+                val next = if (totalCopied == 0) {
+                    try {
+                        queue.take()
+                    } catch (_: InterruptedException) {
+                        return -1
+                    }
+                } else {
+                    queue.poll() ?: break
+                }
+                if (next === EOF_SENTINEL || closed.get()) {
+                    return if (totalCopied > 0) totalCopied else -1
+                }
+                chunk = next
+                currentChunk = chunk
+                currentPos = 0
             }
-            if (next === EOF_SENTINEL || closed.get()) return -1
-            chunk = next
-            currentChunk = chunk
-            currentPos = 0
-        }
 
-        val available = chunk.size - currentPos
-        val toCopy = minOf(len, available)
-        System.arraycopy(chunk, currentPos, b, off, toCopy)
-        currentPos += toCopy
-        if (currentPos >= chunk.size) {
-            currentChunk = null
-            currentPos = 0
+            val available = chunk.size - currentPos
+            val toCopy = minOf(len - totalCopied, available)
+            System.arraycopy(chunk, currentPos, b, off + totalCopied, toCopy)
+            currentPos += toCopy
+            totalCopied += toCopy
+            if (currentPos >= chunk.size) {
+                currentChunk = null
+                currentPos = 0
+            }
         }
-        return toCopy
+        return totalCopied
     }
 
     override fun close() {
@@ -84,11 +99,13 @@ internal class FrameQueueInputStream(
 
 /**
  * Owns the live full-duplex audio pipeline (§8):
- * BT route -> PlayoutEngine (with local tones + JitterBuffer) & CaptureEngine -> Opus -> FrameCodec -> Stream.
+ * Output route (BT/Wired/Speaker) -> PlayoutEngine (with local tones + JitterBuffer) &
+ * CaptureEngine -> Opus -> FrameCodec -> Stream.
  */
 class StreamAudioPipeline(
     val routeManager: AudioRouteManager,
     private val log: IntercomLog,
+    private val inputSourceProvider: () -> InputSource = { InputSource.AUTO },
 ) {
     private val codec = ConcentusOpusCodec()
     @Volatile private var lastDropLogMs = 0L
@@ -113,7 +130,7 @@ class StreamAudioPipeline(
     )
     private val captureEngine = CaptureEngine(
         log = log,
-        preferredInputProvider = { routeManager.findConnectedInputDevice() },
+        preferredInputProvider = { routeManager.findConnectedInputDevice(inputSourceProvider()) },
     )
     private val playoutEngine = PlayoutEngine(codec, jitterBuffer)
 
@@ -128,11 +145,47 @@ class StreamAudioPipeline(
     @Volatile private var pausedForCall = false
     @Volatile private var muted = false
 
+    fun setOutputMode(mode: IntercomAudioOutput) {
+        routeManager.setPreferredOutputMode(mode)
+    }
+
+    fun resolveOutputLabel(mode: IntercomAudioOutput = routeManager.getPreferredOutputMode()): String =
+        routeManager.resolvePreviewOutputLabel(mode)
+
+    fun switchOutputModeLive(
+        mode: IntercomAudioOutput,
+        onStreamError: () -> Unit,
+    ): Boolean {
+        routeManager.setPreferredOutputMode(mode)
+        if (pausedForCall) return true
+        val ok = synchronized(routeLock) {
+            if (!routeManager.acquireRoute()) {
+                routeAcquired = false
+                return@synchronized false
+            }
+            routeAcquired = true
+            val target = routeManager.currentPlayoutTarget()
+            playoutEngine.applyOutputTarget(target.device, target.useMediaUsage)
+            playoutEngine.start()
+            true
+        }
+        if (!ok) return false
+        val hasTx = synchronized(streamLock) { txQueueStream != null }
+        if (hasTx) {
+            captureEngine.stop()
+            captureEngine.setMuted(muted)
+            startCaptureIntoQueue(onStreamError)
+        }
+        return true
+    }
+
     fun ensurePlayoutReady(): Boolean = synchronized(routeLock) {
         if (!routeAcquired) {
             if (!routeManager.acquireRoute()) return@synchronized false
             routeAcquired = true
         }
+        val target = routeManager.currentPlayoutTarget()
+        playoutEngine.applyOutputTarget(target.device, target.useMediaUsage)
         playoutEngine.start()
         true
     }
@@ -252,6 +305,8 @@ class StreamAudioPipeline(
                 }
                 routeAcquired = true
             }
+            val target = routeManager.currentPlayoutTarget()
+            playoutEngine.applyOutputTarget(target.device, target.useMediaUsage)
             codec.reset()
             jitterBuffer.reset()
             playoutEngine.start()

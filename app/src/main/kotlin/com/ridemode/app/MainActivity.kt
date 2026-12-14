@@ -196,6 +196,10 @@ class MainActivity : ComponentActivity() {
                             isInCall = rideState is RideState.InCall,
                             onBack = { screen = Screen.MAIN },
                             onInputSourceChange = { scope.launch { graph.settingsRepo.setInputSource(it) } },
+                            onIntercomAudioOutputChange = { out ->
+                                scope.launch { graph.settingsRepo.setIntercomAudioOutput(out) }
+                                graph.intercomController.setAudioOutput(out, persist = false)
+                            },
                             onSimModeChange = { scope.launch { graph.settingsRepo.setDefaultSimMode(it) } },
                             onPlayerChange = { scope.launch { graph.settingsRepo.setDefaultPlayerPackage(it) } },
                             onToggleNotifApp = { pkg, checked ->

@@ -4,6 +4,8 @@ import com.ridemode.app.diagnostics.DiagBuffer
 import com.ridemode.app.diagnostics.DiagCode
 import com.ridemode.app.diagnostics.Outcome
 import com.ridemode.app.intercom.diag.IntercomLog
+import com.ridemode.app.intercom.net.ControlMessage
+import com.ridemode.app.intercom.net.ControlProtocol
 import com.ridemode.app.intercom.net.IntercomTransport
 import com.ridemode.app.intercom.net.TransportListener
 import com.ridemode.app.intercom.permissions.IntercomPermissionItem
@@ -11,6 +13,7 @@ import com.ridemode.app.intercom.permissions.IntercomPreconditions
 import com.ridemode.app.intercom.security.IntercomPairRepository
 import com.ridemode.app.intercom.security.PairingCrypto
 import com.ridemode.app.intercom.security.StoredPairedRider
+import com.ridemode.app.settings.IntercomAudioOutput
 import java.io.InputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -321,6 +324,133 @@ class ReconnectPolicyTest {
         } finally {
             initCtrl.endSession()
             respCtrl.endSession()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun nonInitiatorKeepsAdvertisingOnManualConnectAndDropsZombieHighRttLink() {
+        val idInit = "00000000000000000000000000000001"
+        val idResp = "ffffffffffffffffffffffffffffffff"
+        val repoInit = FakePairRepo(idInit, "Amin")
+        val repoResp = FakePairRepo(idResp, "Daddy")
+        val pairKey = PairingCrypto.randomBytes(32)
+        repoInit.saveRider(idResp, "Daddy", pairKey, 1_000L)
+        repoResp.saveRider(idInit, "Amin", pairKey, 1_000L)
+
+        var monoMs = 10_000L
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val initTransport = FakeTransport()
+        val respTransport = FakeTransport()
+        val initCtrl = IntercomController(
+            log = IntercomLog(DiagBuffer()),
+            scope = scope,
+            preconditionsProvider = { grantedPreconditions() },
+            startForegroundService = {},
+            pairStore = repoInit,
+            transport = initTransport,
+            nowMonoMs = { monoMs },
+        )
+        val respCtrl = IntercomController(
+            log = IntercomLog(DiagBuffer()),
+            scope = scope,
+            preconditionsProvider = { grantedPreconditions() },
+            startForegroundService = {},
+            pairStore = repoResp,
+            transport = respTransport,
+            nowMonoMs = { monoMs },
+        )
+        initTransport.onSendBytes = { _, bytes -> respCtrl.onBytesReceived("ep-a", bytes) }
+        respTransport.onSendBytes = { _, bytes -> initCtrl.onBytesReceived("ep-b", bytes) }
+
+        try {
+            // Non-initiator taps Connect while initiator also taps Connect simultaneously.
+            respCtrl.startStandby()
+            initCtrl.startStandby()
+            val initAdv = initTransport.lastAdvInfo!!
+            val respAdv = respTransport.lastAdvInfo!!
+            respCtrl.onEndpointFound("ep-a", initAdv)
+            initCtrl.onEndpointFound("ep-b", respAdv)
+
+            val respVisible = respCtrl.state.value.visibleRiders.first()
+            respCtrl.connectToPairedRider(respVisible)
+            assertTrue("Non-initiator must keep Reconnect advertising active", respTransport.advertising)
+
+            initCtrl.connectToPairedRider(initCtrl.state.value.visibleRiders.first())
+            val authBind = byteArrayOf(5, 6, 7, 8)
+            initCtrl.onConnectionInitiated("ep-b", authBind, false, respAdv)
+            respCtrl.onConnectionInitiated("ep-a", authBind, true, initTransport.lastRequestInfo!!)
+            respCtrl.onServiceForegroundReady()
+            initCtrl.onServiceForegroundReady()
+            respCtrl.onConnectionResult("ep-a", true)
+            initCtrl.onConnectionResult("ep-b", true)
+
+            val deadline = System.currentTimeMillis() + 2_500L
+            while (System.currentTimeMillis() < deadline &&
+                (initCtrl.state.value.mode != IntercomMode.CONNECTED ||
+                    respCtrl.state.value.mode != IntercomMode.CONNECTED)
+            ) {
+                Thread.sleep(50L)
+            }
+            assertEquals(IntercomMode.CONNECTED, initCtrl.state.value.mode)
+            assertEquals(IntercomMode.CONNECTED, respCtrl.state.value.mode)
+
+            // 3 consecutive Pongs > 5000ms must drop the zombie bufferbloated link to SEARCHING
+            monoMs = 50_000L
+            initCtrl.onBytesReceived("ep-b", ControlProtocol.encode(ControlMessage.Pong(1, 44_000L)))
+            assertEquals(IntercomMode.CONNECTED, initCtrl.state.value.mode)
+            initCtrl.onBytesReceived("ep-b", ControlProtocol.encode(ControlMessage.Pong(2, 43_000L)))
+            assertEquals(IntercomMode.CONNECTED, initCtrl.state.value.mode)
+            initCtrl.onBytesReceived("ep-b", ControlProtocol.encode(ControlMessage.Pong(3, 42_000L)))
+            assertEquals(IntercomMode.SEARCHING, initCtrl.state.value.mode)
+        } finally {
+            initCtrl.endSession()
+            respCtrl.endSession()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun audioOutputSelectionPersistsAndBluetoothRequiresEarbudsWhileSpeakerDoesNot() {
+        val repo = FakePairRepo("00000000000000000000000000000001", "Amin")
+        repo.saveRider("00000000000000000000000000000002", "Daddy", PairingCrypto.randomBytes(32), 1_000L)
+        val persisted = mutableListOf<IntercomAudioOutput>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val noEarbuds = IntercomPreconditions(
+            permissions = listOf(IntercomPermissionItem("android.permission.RECORD_AUDIO", "Mic", "", true)),
+            locationEnabled = true,
+            bluetoothEnabled = true,
+            playServicesOk = true,
+            earbudsConnected = false,
+        )
+        val ctrl = IntercomController(
+            log = IntercomLog(DiagBuffer()),
+            scope = scope,
+            preconditionsProvider = { noEarbuds },
+            startForegroundService = {},
+            pairStore = repo,
+            transport = FakeTransport(),
+            initialAudioOutput = IntercomAudioOutput.AUTO,
+            onPersistAudioOutput = { persisted.add(it) },
+        )
+        try {
+            ctrl.setAudioOutput(IntercomAudioOutput.BLUETOOTH)
+            assertEquals(IntercomAudioOutput.BLUETOOTH, ctrl.state.value.audioOutput)
+            assertEquals(listOf(IntercomAudioOutput.BLUETOOTH), persisted)
+
+            ctrl.startSession()
+            assertEquals(IntercomMode.ERROR, ctrl.state.value.mode)
+            assertEquals(IntercomErrorReason.EARBUDS_NOT_CONNECTED, ctrl.state.value.error)
+
+            // Switching to PHONE_SPEAKER clears the earbuds error and allows starting on speaker
+            ctrl.setAudioOutput(IntercomAudioOutput.PHONE_SPEAKER)
+            assertEquals(IntercomAudioOutput.PHONE_SPEAKER, ctrl.state.value.audioOutput)
+            assertEquals(null, ctrl.state.value.error)
+
+            ctrl.startSession()
+            assertEquals(IntercomMode.SEARCHING, ctrl.state.value.mode)
+        } finally {
+            ctrl.endSession()
             scope.cancel()
         }
     }

@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -53,6 +54,7 @@ import com.ridemode.app.intercom.core.IntercomMode
 import com.ridemode.app.intercom.core.IntercomState
 import com.ridemode.app.intercom.core.VisibleRider
 import com.ridemode.app.intercom.permissions.IntercomPreconditions
+import com.ridemode.app.settings.IntercomAudioOutput
 import com.ridemode.app.ui.RideColors
 
 @Composable
@@ -189,6 +191,7 @@ fun IntercomScreen(
             st.isSessionActive -> SessionView(
                 state = st,
                 onToggleMute = { viewModel.toggleMute() },
+                onSelectAudioOutput = { viewModel.setAudioOutput(it) },
                 onEndSession = { viewModel.endSession() },
             )
             st.mode == IntercomMode.VISIBLE -> VisibleView(
@@ -202,6 +205,7 @@ fun IntercomScreen(
                 onNameChange = { viewModel.setDisplayName(it) },
                 onMakeVisible = { showVisiblePasswordDialog = true },
                 onRefreshNearby = { viewModel.refreshStandby() },
+                onSelectAudioOutput = { viewModel.setAudioOutput(it) },
                 onConnectRider = { rider ->
                     if (rider.isPaired) {
                         viewModel.connectToRider(rider)
@@ -222,6 +226,7 @@ private fun IdleView(
     onNameChange: (String) -> Unit,
     onMakeVisible: () -> Unit,
     onRefreshNearby: () -> Unit,
+    onSelectAudioOutput: (IntercomAudioOutput) -> Unit,
     onConnectRider: (VisibleRider) -> Unit,
     onOpenLoopbackDebug: (() -> Unit)?,
 ) {
@@ -267,6 +272,14 @@ private fun IdleView(
             }
         }
     }
+
+    AudioOutputSelectorCard(
+        selected = state.audioOutput,
+        activeLabel = state.activeOutputLabel,
+        containerColor = RideColors.Surface,
+        accentColor = RideColors.BlueAccent,
+        onSelect = onSelectAudioOutput,
+    )
 
     Surface(color = RideColors.Surface, shape = RoundedCornerShape(14.dp)) {
         Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -387,6 +400,7 @@ private fun VisibleView(displayName: String, remainingSec: Int, failedAttempts: 
 private fun SessionView(
     state: IntercomState,
     onToggleMute: () -> Unit,
+    onSelectAudioOutput: (IntercomAudioOutput) -> Unit,
     onEndSession: () -> Unit,
 ) {
     val peer = state.activePeerName ?: "Rider"
@@ -534,6 +548,14 @@ private fun SessionView(
                 Text(if (state.isMuted) "UNMUTE MIC" else "MUTE MIC", fontSize = 17.sp, fontWeight = FontWeight.Bold)
             }
 
+            AudioOutputSelectorCard(
+                selected = state.audioOutput,
+                activeLabel = state.activeOutputLabel,
+                containerColor = Color(0x33000000),
+                accentColor = brightText,
+                onSelect = onSelectAudioOutput,
+            )
+
             Button(
                 onClick = { showDisconnectConfirm = true },
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626), contentColor = Color.White),
@@ -549,6 +571,79 @@ private fun SessionView(
                 fontWeight = FontWeight.Bold,
                 color = brightText,
             )
+        }
+    }
+}
+
+@Composable
+private fun AudioOutputSelectorCard(
+    selected: IntercomAudioOutput,
+    activeLabel: String,
+    containerColor: Color,
+    accentColor: Color,
+    onSelect: (IntercomAudioOutput) -> Unit,
+) {
+    Surface(
+        color = containerColor,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f)),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Audio Output",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = RideColors.TextPrimary,
+                )
+                Text(
+                    text = activeLabel,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = accentColor,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                IntercomAudioOutput.entries.forEach { option ->
+                    val label = when (option) {
+                        IntercomAudioOutput.AUTO -> "Auto"
+                        IntercomAudioOutput.BLUETOOTH -> "Bluetooth"
+                        IntercomAudioOutput.PHONE_SPEAKER -> "Speaker"
+                    }
+                    val isSelected = selected == option
+                    OutlinedButton(
+                        onClick = { onSelect(option) },
+                        border = BorderStroke(
+                            width = if (isSelected) 1.5.dp else 1.dp,
+                            color = if (isSelected) accentColor else RideColors.TextSecondary.copy(alpha = 0.35f),
+                        ),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = if (isSelected) accentColor.copy(alpha = 0.22f) else Color.Transparent,
+                            contentColor = if (isSelected) Color.White else RideColors.TextSecondary,
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        modifier = Modifier.weight(1f).height(42.dp),
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 13.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
         }
     }
 }
