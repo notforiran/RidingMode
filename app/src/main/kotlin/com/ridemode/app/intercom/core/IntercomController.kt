@@ -1516,6 +1516,8 @@ class IntercomController(
     }
 
     private fun startSupervisionAndStreams(endpointId: String) {
+        // Cancel any stale IO stream cleanup from a prior drop before opening new live streams.
+        sessionEpoch++
         reconnectAuthTimeoutJob?.cancel()
         reconnectAuthTimeoutJob = null
         activeEndpointId = endpointId

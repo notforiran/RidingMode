@@ -147,21 +147,39 @@ class GroupAudioPipeline(
         )
     }
 
-    fun attachHostPeerTx(endpointId: String, sendStream: (InputStream) -> Unit) {
-        val peer = hostPeers.computeIfAbsent(endpointId) { HostPeerAudio(it) }
+    fun attachHostPeerTx(endpointId: String, replaceExisting: Boolean = false, sendStream: (InputStream) -> Unit): Long {
+        val peer = if (replaceExisting) {
+            val fresh = HostPeerAudio(endpointId)
+            val old = hostPeers.put(endpointId, fresh)
+            old?.close()
+            fresh
+        } else {
+            hostPeers.computeIfAbsent(endpointId) { HostPeerAudio(it) }
+        }
         val nextTx = FrameQueueInputStream()
         val oldTx = peer.swapTx(nextTx)
         oldTx?.close()
         sendStream(nextTx)
+        return peer.generation
     }
+
+    fun currentHostPeerGeneration(endpointId: String): Long =
+        hostPeers[endpointId]?.generation ?: 0L
 
     fun attachHostPeerRx(endpointId: String, input: InputStream) {
         val peer = hostPeers.computeIfAbsent(endpointId) { HostPeerAudio(it) }
         peer.startRx(input)
     }
 
-    fun removeHostPeer(endpointId: String) {
-        hostPeers.remove(endpointId)?.close()
+    fun removeHostPeer(endpointId: String, expectedGeneration: Long? = null) {
+        val removed = if (expectedGeneration == null) {
+            hostPeers.remove(endpointId)
+        } else {
+            val cur = hostPeers[endpointId]
+            if (cur != null && cur.generation == expectedGeneration && hostPeers.remove(endpointId, cur)) cur
+            else null
+        }
+        removed?.close()
     }
 
     private fun runHostMixLoop() {
@@ -380,6 +398,7 @@ class GroupAudioPipeline(
     }
 
     private class HostPeerAudio(val endpointId: String) {
+        val generation: Long = NEXT_PEER_GEN.incrementAndGet()
         val codec = ConcentusOpusCodec(
             bitrateBps = ConcentusOpusCodec.GROUP_BITRATE_BPS,
             complexityLevel = ConcentusOpusCodec.GROUP_COMPLEXITY,
@@ -443,5 +462,6 @@ class GroupAudioPipeline(
 
     companion object {
         const val HOST_SOURCE_ID = "__HOST__"
+        private val NEXT_PEER_GEN = java.util.concurrent.atomic.AtomicLong(0L)
     }
 }

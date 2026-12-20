@@ -624,8 +624,9 @@ class GroupIntercomController(
             txRecoveryJobs.remove(endpointId)?.cancel()
             val removed = hostConnectedPeers.remove(endpointId)
             if (removed != null) {
+                val removedGen = removed.audioGen
                 scope.launch(Dispatchers.IO) {
-                    audioPipeline?.removeHostPeer(endpointId)
+                    audioPipeline?.removeHostPeer(endpointId, expectedGeneration = removedGen.takeIf { it != 0L })
                 }
                 playToneWithCooldown(IntercomTone.DISCONNECT)
                 broadcastPeerEvent(joined = false, memberIdHex = removed.memberIdHex, excludeEndpointId = endpointId)
@@ -848,14 +849,15 @@ class GroupIntercomController(
     ) {
         // Evict any stale endpoint for the same rider ID before admitting the reconnected socket.
         hostConnectedPeers.entries.firstOrNull { it.value.memberIdHex == memberIdHex && it.key != endpointId }?.let { stale ->
-            hostConnectedPeers.remove(stale.key)
+            val stalePeer = hostConnectedPeers.remove(stale.key)
             txRecoveryJobs.remove(stale.key)?.cancel()
+            val staleGen = stalePeer?.audioGen ?: 0L
             scope.launch(Dispatchers.IO) {
-                audioPipeline?.removeHostPeer(stale.key)
+                audioPipeline?.removeHostPeer(stale.key, expectedGeneration = staleGen.takeIf { it != 0L })
             }
             transport?.disconnectFromEndpoint(stale.key)
         }
-        hostConnectedPeers[endpointId] = HostConnectedPeer(
+        val peerRecord = HostConnectedPeer(
             endpointId = endpointId,
             memberIdHex = memberIdHex,
             displayName = memberName,
@@ -863,6 +865,7 @@ class GroupIntercomController(
             isSpeaking = false,
             lastHbMonoMs = nowMonoMs(),
         )
+        hostConnectedPeers[endpointId] = peerRecord
         val accept = GroupMessage.JoinAccepted(
             groupName = _state.value.groupName,
             hostId = localIdBytes,
@@ -873,9 +876,10 @@ class GroupIntercomController(
         playToneWithCooldown(IntercomTone.CONNECT)
         // Notify all OTHER connected riders so everyone hears the join chime immediately.
         broadcastPeerEvent(joined = true, memberIdHex = memberIdHex, excludeEndpointId = endpointId)
-        audioPipeline?.attachHostPeerTx(endpointId) { stream ->
+        val newGen = audioPipeline?.attachHostPeerTx(endpointId, replaceExisting = true) { stream ->
             transport?.sendStream(endpointId, stream)
-        }
+        } ?: 0L
+        peerRecord.audioGen = newGen
         log.event(DiagCode.INTERCOM_GROUP_PEER_JOIN, Outcome.OK, hostConnectedPeers.size.toLong())
         broadcastRoster()
         refreshHostAdvertisingNow()
@@ -959,6 +963,9 @@ class GroupIntercomController(
             memberReconnectKey = newKey
         }
 
+        // Cancel any stale IO stream cleanup from a previous disconnect before opening new streams.
+        sessionEpoch++
+        txRecoveryJobs.remove(endpointId)?.cancel()
         memberWatchdogJob?.cancel(); memberWatchdogJob = null
         memberReconnectJob?.cancel(); memberReconnectJob = null
         memberPendingAuth = null
@@ -1102,10 +1109,11 @@ class GroupIntercomController(
                 }
                 if (dead.isNotEmpty()) {
                     dead.forEach { (ep, memberIdHex) ->
-                        hostConnectedPeers.remove(ep)
+                        val removedPeer = hostConnectedPeers.remove(ep)
                         txRecoveryJobs.remove(ep)?.cancel()
+                        val removedGen = removedPeer?.audioGen ?: 0L
                         scope.launch(Dispatchers.IO) {
-                            audioPipeline?.removeHostPeer(ep)
+                            audioPipeline?.removeHostPeer(ep, expectedGeneration = removedGen.takeIf { it != 0L })
                         }
                         transport?.disconnectFromEndpoint(ep)
                         playToneWithCooldown(IntercomTone.DISCONNECT)
@@ -1176,8 +1184,10 @@ class GroupIntercomController(
         if (!isRunning || _state.value.role != GroupRole.MEMBER) return
         val epoch = ++sessionEpoch
         memberWatchdogJob?.cancel(); memberWatchdogJob = null
+        memberHostEndpointId?.let { txRecoveryJobs.remove(it)?.cancel() }
         memberPendingAuth = null
         memberHostEndpointId = null
+        memberLastHbMonoMs = 0L
         clearPendingMemberRx()
         scope.launch(Dispatchers.IO) {
             if (isRunning && sessionEpoch == epoch) {
@@ -1363,6 +1373,7 @@ class GroupIntercomController(
         @Volatile var isMuted: Boolean,
         @Volatile var isSpeaking: Boolean,
         @Volatile var lastHbMonoMs: Long,
+        @Volatile var audioGen: Long = 0L,
     )
 
     private class MemberPendingAuth(
