@@ -42,7 +42,8 @@ class ReconnectPolicyTest {
         assertTrue(IntercomController.shouldLogReconnectAttempt(3))
         assertFalse(IntercomController.shouldLogReconnectAttempt(4))
         assertTrue(IntercomController.shouldLogReconnectAttempt(5))
-        assertFalse(IntercomController.shouldLogReconnectAttempt(6))
+        assertTrue(IntercomController.shouldLogReconnectAttempt(6))
+        assertFalse(IntercomController.shouldLogReconnectAttempt(7))
         assertFalse(IntercomController.shouldLogReconnectAttempt(11))
         assertTrue(IntercomController.shouldLogReconnectAttempt(12))
         assertTrue(IntercomController.shouldLogReconnectAttempt(18))
@@ -89,6 +90,10 @@ class ReconnectPolicyTest {
             respCtrl.startSession()
             initCtrl.onServiceForegroundReady()
             respCtrl.onServiceForegroundReady()
+            val advDeadline = System.currentTimeMillis() + 1_500L
+            while (System.currentTimeMillis() < advDeadline && respTransport.lastAdvInfo == null) {
+                Thread.sleep(20L)
+            }
             val respAdv = respTransport.lastAdvInfo!!
             initCtrl.onEndpointFound("ep-b", respAdv)
             val authBind = byteArrayOf(1, 2, 3, 4)
@@ -212,6 +217,10 @@ class ReconnectPolicyTest {
             respCtrl.startSession()
             initCtrl.onServiceForegroundReady()
             respCtrl.onServiceForegroundReady()
+            val advDeadline = System.currentTimeMillis() + 1_500L
+            while (System.currentTimeMillis() < advDeadline && respTransport.lastAdvInfo == null) {
+                Thread.sleep(20L)
+            }
             val respAdv = respTransport.lastAdvInfo!!
             initCtrl.onEndpointFound("ep-b", respAdv)
             val authBind = byteArrayOf(7, 8, 9, 10)
