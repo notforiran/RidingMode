@@ -29,6 +29,13 @@ class DiagFileStore(
     }
 
     override fun record(event: DiagEvent) {
+        // Keep persisted log compact: skip high-frequency routine RTT/BW spam so full rides fit.
+        val isRoutineIntercomTelemetry = event.subsystem == Subsystem.INTERCOM && (
+            (event.code == DiagCode.INTERCOM_PING_RTT && (event.latencyMs ?: 0L) < HIGH_RTT_PERSIST_MS) ||
+                event.code == DiagCode.INTERCOM_BW_CHANGED
+            )
+        if (isRoutineIntercomTelemetry) return
+
         val isIntercomSignificant = event.subsystem == Subsystem.INTERCOM &&
             event.code != DiagCode.INTERCOM_PING_RTT &&
             event.code != DiagCode.INTERCOM_BW_CHANGED
@@ -41,6 +48,10 @@ class DiagFileStore(
             lines.addLast(DiagLine.encode(event))
             if (shouldFlush) flushLocked()
         }
+    }
+
+    companion object {
+        const val HIGH_RTT_PERSIST_MS = 250L
     }
 
     fun flush() {

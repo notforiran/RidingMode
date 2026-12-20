@@ -15,20 +15,25 @@ interface VoiceCodec {
 /**
  * Pure-Java Opus codec (§2.4): 16 kHz mono, 20 ms (320 samples), 24 kbps CBR, complexity 5, DTX off.
  */
-class ConcentusOpusCodec : VoiceCodec {
+class ConcentusOpusCodec(
+    bitrateBps: Int = BITRATE_BPS,
+    complexityLevel: Int = COMPLEXITY,
+) : VoiceCodec {
     companion object {
         const val SAMPLE_RATE = 16_000
         const val CHANNELS = 1
         const val FRAME_SAMPLES = 320 // 20 ms at 16 kHz
         const val BITRATE_BPS = 24_000
+        const val GROUP_BITRATE_BPS = 16_000
         const val COMPLEXITY = 5
+        const val GROUP_COMPLEXITY = 3
     }
 
     private val encLock = Any()
     private val decLock = Any()
     private val encoder = OpusEncoder(SAMPLE_RATE, CHANNELS, OpusApplication.OPUS_APPLICATION_VOIP).apply {
-        bitrate = BITRATE_BPS
-        complexity = COMPLEXITY
+        bitrate = bitrateBps
+        complexity = complexityLevel
         useVBR = false
         useDTX = false
     }

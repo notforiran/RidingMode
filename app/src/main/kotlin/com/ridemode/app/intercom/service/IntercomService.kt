@@ -15,11 +15,15 @@ import com.ridemode.app.MainActivity
 import com.ridemode.app.RideApp
 import com.ridemode.app.intercom.core.IntercomMode
 import com.ridemode.app.intercom.core.IntercomState
+import com.ridemode.app.intercom.group.GroupMode
+import com.ridemode.app.intercom.group.GroupRole
+import com.ridemode.app.intercom.group.GroupState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 /**
@@ -42,14 +46,17 @@ class IntercomService : Service() {
             return START_NOT_STICKY
         }
         val controller = app.graph.intercomController
+        val groupController = app.graph.groupIntercomController
 
         when (intent?.action) {
             ACTION_TOGGLE_MUTE -> {
-                controller.toggleMute()
+                if (groupController.state.value.isSessionActive) groupController.toggleMute()
+                else controller.toggleMute()
                 return START_NOT_STICKY
             }
             ACTION_END_SESSION -> {
-                controller.endSession()
+                if (groupController.state.value.isSessionActive) groupController.leaveOrEndGroup()
+                if (controller.state.value.isSessionActive) controller.endSession()
                 return START_NOT_STICKY
             }
         }
@@ -57,14 +64,17 @@ class IntercomService : Service() {
         if (!observerStarted) {
             observerStarted = true
             scope.launch {
-                controller.state.collectLatest { st ->
-                    val nm = getSystemService(NotificationManager::class.java)
-                    if (st.isSessionActive) {
-                        nm.notify(NOTIFICATION_ID, buildNotification(st))
-                    } else if (foregroundStarted) {
-                        shutdownForeground(controller.state.value.isSessionActive)
+                combine(controller.state, groupController.state) { duo, grp -> duo to grp }
+                    .collectLatest { (duo, grp) ->
+                        val nm = getSystemService(NotificationManager::class.java)
+                        when {
+                            grp.isSessionActive -> nm.notify(NOTIFICATION_ID, buildGroupNotification(grp))
+                            duo.isSessionActive -> nm.notify(NOTIFICATION_ID, buildNotification(duo))
+                            foregroundStarted -> shutdownForeground(
+                                controller.state.value.isSessionActive || groupController.state.value.isSessionActive,
+                            )
+                        }
                     }
-                }
             }
         }
 
@@ -76,12 +86,21 @@ class IntercomService : Service() {
             } else {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
             }
+            val initialNotif = if (groupController.state.value.isSessionActive) {
+                buildGroupNotification(groupController.state.value)
+            } else {
+                buildNotification(controller.state.value)
+            }
             startForeground(
                 NOTIFICATION_ID,
-                buildNotification(controller.state.value),
+                initialNotif,
                 fgsType,
             )
             acquireWakeLock()
+        }
+        if (groupController.state.value.isSessionActive) {
+            groupController.onServiceForegroundReady()
+        } else if (controller.state.value.isSessionActive) {
             controller.onServiceForegroundReady()
         }
         return START_NOT_STICKY
@@ -177,6 +196,49 @@ class IntercomService : Service() {
             .setContentIntent(openIntent)
             .addAction(Notification.Action.Builder(null, muteLabel, muteIntent).build())
             .addAction(Notification.Action.Builder(null, "End session", endIntent).build())
+            .build()
+    }
+
+    private fun buildGroupNotification(st: GroupState): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            10,
+            Intent(this, MainActivity::class.java).apply {
+                putExtra(EXTRA_OPEN_INTERCOM, true)
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val muteIntent = PendingIntent.getService(
+            this,
+            11,
+            Intent(this, IntercomService::class.java).setAction(ACTION_TOGGLE_MUTE),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val endIntent = PendingIntent.getService(
+            this,
+            12,
+            Intent(this, IntercomService::class.java).setAction(ACTION_END_SESSION),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val gName = st.groupName.ifBlank { "Group" }
+        val statusText = when {
+            st.pausedForCall -> "$gName · Paused for phone call"
+            st.role == GroupRole.HOST -> "Hosting $gName · ${st.members.size}/${st.maxMembers} riders"
+            st.mode == GroupMode.CONNECTED -> "In $gName · ${st.members.size}/${st.maxMembers} riders"
+            st.mode == GroupMode.RECONNECTING -> "Reconnecting to $gName..."
+            else -> "Joining $gName..."
+        }
+        val muteLabel = if (st.isMuted) "Unmute" else "Mute"
+        val endLabel = if (st.role == GroupRole.HOST) "End group" else "Leave group"
+        return Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_headset)
+            .setContentTitle("Group Intercom")
+            .setContentText(statusText)
+            .setOngoing(true)
+            .setContentIntent(openIntent)
+            .addAction(Notification.Action.Builder(null, muteLabel, muteIntent).build())
+            .addAction(Notification.Action.Builder(null, endLabel, endIntent).build())
             .build()
     }
 

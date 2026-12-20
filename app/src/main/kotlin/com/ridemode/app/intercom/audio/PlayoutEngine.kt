@@ -27,6 +27,21 @@ class PlayoutEngine(
 
     private val toneLock = Any()
     private val pendingToneSamples = ArrayDeque<Short>()
+    private val directPcmLock = Any()
+    private val directPcmQueue = ArrayDeque<ShortArray>()
+    @Volatile private var directPcmMode = false
+
+    fun setDirectPcmMode(enabled: Boolean) {
+        directPcmMode = enabled
+        synchronized(directPcmLock) { directPcmQueue.clear() }
+    }
+
+    fun enqueueDirectPcm(pcm: ShortArray) {
+        synchronized(directPcmLock) {
+            if (directPcmQueue.size >= 8) directPcmQueue.removeFirst()
+            directPcmQueue.addLast(pcm)
+        }
+    }
 
     fun enqueueTone(tone: IntercomTone) {
         val samples = ToneGenerator.generate(tone)
@@ -72,6 +87,7 @@ class PlayoutEngine(
     fun stop() {
         stopKeepingTones()
         clearTones()
+        synchronized(directPcmLock) { directPcmQueue.clear() }
     }
 
     private fun stopKeepingTones() {
@@ -140,13 +156,19 @@ class PlayoutEngine(
         try {
             track.play()
             while (running.get()) {
-                val remotePcm: ShortArray? = when (val pop = jitterBuffer.pop()) {
-                    is JitterPop.Frame -> {
-                        if (pop.frame.muted || pop.frame.opusPayload.isEmpty()) null
-                        else try { codec.decode(pop.frame.opusPayload) } catch (_: Exception) { null }
+                val remotePcm: ShortArray? = if (directPcmMode) {
+                    synchronized(directPcmLock) {
+                        if (directPcmQueue.isNotEmpty()) directPcmQueue.removeFirst() else null
                     }
-                    JitterPop.Plc -> try { codec.decodePlc() } catch (_: Exception) { null }
-                    JitterPop.Silence -> null
+                } else {
+                    when (val pop = jitterBuffer.pop()) {
+                        is JitterPop.Frame -> {
+                            if (pop.frame.muted || pop.frame.opusPayload.isEmpty()) null
+                            else try { codec.decode(pop.frame.opusPayload) } catch (_: Exception) { null }
+                        }
+                        JitterPop.Plc -> try { codec.decodePlc() } catch (_: Exception) { null }
+                        JitterPop.Silence -> null
+                    }
                 }
 
                 synchronized(toneLock) {

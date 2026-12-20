@@ -13,12 +13,18 @@ interface TransportListener {
         endpointInfo: ByteArray,
     )
     fun onConnectionResult(endpointId: String, success: Boolean)
+    fun onConnectionResultWithCode(endpointId: String, success: Boolean, statusCode: Int) {
+        onConnectionResult(endpointId, success)
+    }
     fun onDisconnected(endpointId: String)
     fun onBandwidthChanged(endpointId: String, quality: LinkQuality)
     fun onBytesReceived(endpointId: String, bytes: ByteArray)
     fun onStreamReceived(endpointId: String, stream: InputStream)
     fun onTxStreamFailed(endpointId: String) {}
     fun onSendFailed(endpointId: String) {}
+    fun onAdvertisingResult(ok: Boolean, statusCode: Int) {}
+    fun onDiscoveryResult(ok: Boolean, statusCode: Int) {}
+    fun onRequestConnectionResult(endpointId: String, ok: Boolean, statusCode: Int) {}
 }
 
 interface IntercomTransport {

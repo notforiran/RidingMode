@@ -83,7 +83,8 @@ class NearbyTransport(context: Context) : IntercomTransport {
         }
 
         override fun onConnectionResult(endpointId: String, result: ConnectionResolution) {
-            listener?.onConnectionResult(endpointId, result.status.isSuccess)
+            val code = result.status.statusCode.coerceAtLeast(0)
+            listener?.onConnectionResultWithCode(endpointId, result.status.isSuccess, code)
         }
 
         override fun onDisconnected(endpointId: String) {
@@ -119,12 +120,14 @@ class NearbyTransport(context: Context) : IntercomTransport {
     override fun startAdvertising(endpointInfo: ByteArray, onResult: (Boolean) -> Unit) {
         val gen = advGeneration.incrementAndGet()
         val infoCopy = endpointInfo.copyOf()
-        client.stopAdvertising()
-        mainHandler.postDelayed({
-            if (advGeneration.get() == gen) {
+        val started = java.util.concurrent.atomic.AtomicBoolean(false)
+        val launch = {
+            if (started.compareAndSet(false, true) && advGeneration.get() == gen) {
                 attemptStartAdvertising(infoCopy, gen, retriesLeft = 2, onResult = onResult)
             }
-        }, 60L)
+        }
+        client.stopAdvertising()
+        mainHandler.postDelayed({ launch() }, 100L)
     }
 
     private fun attemptStartAdvertising(
@@ -139,15 +142,19 @@ class NearbyTransport(context: Context) : IntercomTransport {
             .build()
         client.startAdvertising(endpointInfo, SERVICE_ID, connectionLifecycleCallback, options)
             .addOnSuccessListener {
-                if (advGeneration.get() == gen) onResult(true)
+                if (advGeneration.get() == gen) {
+                    listener?.onAdvertisingResult(true, 0)
+                    onResult(true)
+                }
             }
             .addOnFailureListener { err ->
                 if (advGeneration.get() != gen) return@addOnFailureListener
-                val code = (err as? ApiException)?.statusCode
+                val rawCode = (err as? ApiException)?.statusCode
+                val diagCode = rawCode?.coerceAtLeast(0) ?: 999
                 val shouldRetry = retriesLeft > 0 && (
-                    code == ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING ||
-                        code == ConnectionsStatusCodes.STATUS_OUT_OF_ORDER_API_CALL ||
-                        code == ConnectionsStatusCodes.STATUS_RADIO_ERROR
+                    rawCode == ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING ||
+                        rawCode == ConnectionsStatusCodes.STATUS_OUT_OF_ORDER_API_CALL ||
+                        rawCode == ConnectionsStatusCodes.STATUS_RADIO_ERROR
                     )
                 if (shouldRetry) {
                     client.stopAdvertising()
@@ -155,7 +162,9 @@ class NearbyTransport(context: Context) : IntercomTransport {
                         attemptStartAdvertising(endpointInfo, gen, retriesLeft - 1, onResult)
                     }, RETRY_DELAY_MS)
                 } else {
-                    onResult(code == ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING)
+                    val ok = rawCode == ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING
+                    listener?.onAdvertisingResult(ok, diagCode)
+                    onResult(ok)
                 }
             }
     }
@@ -167,12 +176,14 @@ class NearbyTransport(context: Context) : IntercomTransport {
 
     override fun startDiscovery(onResult: (Boolean) -> Unit) {
         val gen = discGeneration.incrementAndGet()
-        client.stopDiscovery()
-        mainHandler.postDelayed({
-            if (discGeneration.get() == gen) {
+        val started = java.util.concurrent.atomic.AtomicBoolean(false)
+        val launch = {
+            if (started.compareAndSet(false, true) && discGeneration.get() == gen) {
                 attemptStartDiscovery(gen, retriesLeft = 2, onResult = onResult)
             }
-        }, 60L)
+        }
+        client.stopDiscovery()
+        mainHandler.postDelayed({ launch() }, 100L)
     }
 
     private fun attemptStartDiscovery(
@@ -186,15 +197,19 @@ class NearbyTransport(context: Context) : IntercomTransport {
             .build()
         client.startDiscovery(SERVICE_ID, discoveryCallback, options)
             .addOnSuccessListener {
-                if (discGeneration.get() == gen) onResult(true)
+                if (discGeneration.get() == gen) {
+                    listener?.onDiscoveryResult(true, 0)
+                    onResult(true)
+                }
             }
             .addOnFailureListener { err ->
                 if (discGeneration.get() != gen) return@addOnFailureListener
-                val code = (err as? ApiException)?.statusCode
+                val rawCode = (err as? ApiException)?.statusCode
+                val diagCode = rawCode?.coerceAtLeast(0) ?: 999
                 val shouldRetry = retriesLeft > 0 && (
-                    code == ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING ||
-                        code == ConnectionsStatusCodes.STATUS_OUT_OF_ORDER_API_CALL ||
-                        code == ConnectionsStatusCodes.STATUS_RADIO_ERROR
+                    rawCode == ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING ||
+                        rawCode == ConnectionsStatusCodes.STATUS_OUT_OF_ORDER_API_CALL ||
+                        rawCode == ConnectionsStatusCodes.STATUS_RADIO_ERROR
                     )
                 if (shouldRetry) {
                     client.stopDiscovery()
@@ -202,7 +217,9 @@ class NearbyTransport(context: Context) : IntercomTransport {
                         attemptStartDiscovery(gen, retriesLeft - 1, onResult)
                     }, RETRY_DELAY_MS)
                 } else {
-                    onResult(code == ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING)
+                    val ok = rawCode == ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING
+                    listener?.onDiscoveryResult(ok, diagCode)
+                    onResult(ok)
                 }
             }
     }
@@ -218,12 +235,17 @@ class NearbyTransport(context: Context) : IntercomTransport {
         onResult: (Boolean) -> Unit,
     ) {
         client.requestConnection(localEndpointInfo, remoteEndpointId, connectionLifecycleCallback)
-            .addOnSuccessListener { onResult(true) }
+            .addOnSuccessListener {
+                listener?.onRequestConnectionResult(remoteEndpointId, true, 0)
+                onResult(true)
+            }
             .addOnFailureListener { err ->
-                val code = (err as? ApiException)?.statusCode
-                if (code == ConnectionsStatusCodes.STATUS_ALREADY_CONNECTED_TO_ENDPOINT) {
+                val rawCode = (err as? ApiException)?.statusCode
+                val diagCode = rawCode?.coerceAtLeast(0) ?: 999
+                if (rawCode == ConnectionsStatusCodes.STATUS_ALREADY_CONNECTED_TO_ENDPOINT) {
                     client.disconnectFromEndpoint(remoteEndpointId)
                 }
+                listener?.onRequestConnectionResult(remoteEndpointId, false, diagCode)
                 onResult(false)
             }
     }

@@ -53,13 +53,19 @@ import com.ridemode.app.intercom.core.IntercomErrorReason
 import com.ridemode.app.intercom.core.IntercomMode
 import com.ridemode.app.intercom.core.IntercomState
 import com.ridemode.app.intercom.core.VisibleRider
+import com.ridemode.app.intercom.group.GroupIntercomController
+import com.ridemode.app.intercom.group.GroupIntercomSection
+import com.ridemode.app.intercom.group.GroupMode
 import com.ridemode.app.intercom.permissions.IntercomPreconditions
 import com.ridemode.app.settings.IntercomAudioOutput
 import com.ridemode.app.ui.RideColors
 
+private enum class IntercomTab { DUO, GROUP }
+
 @Composable
 fun IntercomScreen(
     viewModel: IntercomViewModel,
+    groupController: GroupIntercomController? = null,
     preconditions: IntercomPreconditions,
     onBack: () -> Unit,
     onRequestPermissions: () -> Unit,
@@ -68,22 +74,44 @@ fun IntercomScreen(
     onOpenLoopbackDebug: (() -> Unit)? = null,
 ) {
     val st by viewModel.state.collectAsState()
+    val groupState = groupController?.state?.collectAsState()?.value
+    var activeTab by remember {
+        mutableStateOf(
+            if (groupState?.isSessionActive == true && !st.isSessionActive) IntercomTab.GROUP else IntercomTab.DUO,
+        )
+    }
     var showVisiblePasswordDialog by remember { mutableStateOf(false) }
     var selectedRiderForPair by remember { mutableStateOf<VisibleRider?>(null) }
     var debugTaps by remember { mutableStateOf(0) }
 
+    LaunchedEffect(st.isSessionActive, groupState?.isSessionActive) {
+        if (groupState?.isSessionActive == true) activeTab = IntercomTab.GROUP
+        else if (st.isSessionActive) activeTab = IntercomTab.DUO
+    }
+
+    LaunchedEffect(activeTab, st.isSessionActive, groupState?.isSessionActive) {
+        if (activeTab == IntercomTab.DUO) {
+            if (!st.isSessionActive) viewModel.startStandby()
+        } else {
+            if (!st.isSessionActive) viewModel.stopStandby()
+        }
+    }
+
     DisposableEffect(Unit) {
-        viewModel.startStandby()
         onDispose {
             viewModel.stopStandby()
         }
     }
 
-    LaunchedEffect(preconditions) {
+    LaunchedEffect(preconditions, activeTab) {
         if (st.mode == IntercomMode.ERROR && preconditions.firstBlockingError(requireEarbuds = false) == null) {
             viewModel.clearError()
         }
-        if (preconditions.allPermissionsGranted && preconditions.locationEnabled && preconditions.bluetoothEnabled) {
+        if (activeTab == IntercomTab.DUO &&
+            preconditions.allPermissionsGranted &&
+            preconditions.locationEnabled &&
+            preconditions.bluetoothEnabled
+        ) {
             viewModel.startStandby()
         }
     }
@@ -119,14 +147,20 @@ fun IntercomScreen(
         )
     }
 
-    val isLinkConnected = st.isSessionActive &&
+    val isDuoLive = st.isSessionActive &&
         st.mode == IntercomMode.CONNECTED &&
         !st.pausedForCall &&
         st.error == null
+    val isGroupLive = groupState?.isSessionActive == true &&
+        (groupState.mode == GroupMode.HOSTING || groupState.mode == GroupMode.CONNECTED) &&
+        !groupState.pausedForCall &&
+        groupState.error == null
     val screenBackground = when {
-        !st.isSessionActive -> RideColors.Background
-        isLinkConnected -> Color(0xFF072315)
-        else -> Color(0xFF280B10)
+        activeTab == IntercomTab.GROUP && groupState?.isSessionActive == true ->
+            if (isGroupLive) Color(0xFF072315) else Color(0xFF280B10)
+        activeTab == IntercomTab.DUO && st.isSessionActive ->
+            if (isDuoLive) Color(0xFF072315) else Color(0xFF280B10)
+        else -> RideColors.Background
     }
 
     Column(
@@ -154,8 +188,35 @@ fun IntercomScreen(
             TextButton(onClick = onBack) { Text("Back", color = RideColors.BlueAccent, fontSize = 16.sp) }
         }
 
+        // Two-mode switcher: Duo (1-on-1) | Group (2+)
+        if (groupController != null && groupState != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                IntercomModeTabButton(
+                    label = "Duo (1-on-1)",
+                    selected = activeTab == IntercomTab.DUO,
+                    isLive = st.isSessionActive,
+                    onClick = { activeTab = IntercomTab.DUO },
+                    modifier = Modifier.weight(1f),
+                )
+                IntercomModeTabButton(
+                    label = "Group (2+)",
+                    selected = activeTab == IntercomTab.GROUP,
+                    isLive = groupState.isSessionActive,
+                    onClick = {
+                        groupController.syncDisplayName(st.displayName)
+                        activeTab = IntercomTab.GROUP
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
         // Permission / environment error banner
-        val blocking = st.error ?: preconditions.firstBlockingError(requireEarbuds = false)
+        val blocking = (if (activeTab == IntercomTab.GROUP) groupState?.error else st.error)
+            ?: preconditions.firstBlockingError(requireEarbuds = false)
         if (blocking != null) {
             ErrorBanner(
                 reason = blocking,
@@ -169,6 +230,7 @@ fun IntercomScreen(
                         IntercomErrorReason.PLAY_SERVICES_MISSING -> onRequestPermissions()
                     }
                     viewModel.clearError()
+                    groupController?.clearFeedback()
                 },
             )
         }
@@ -187,35 +249,54 @@ fun IntercomScreen(
             }
         }
 
-        when {
-            st.isSessionActive -> SessionView(
-                state = st,
-                onToggleMute = { viewModel.toggleMute() },
-                onSelectAudioOutput = { viewModel.setAudioOutput(it) },
-                onEndSession = { viewModel.endSession() },
-            )
-            st.mode == IntercomMode.VISIBLE -> VisibleView(
-                displayName = st.displayName,
-                remainingSec = st.visibleRemainingSec,
-                failedAttempts = st.visibleFailedAttempts,
-                onStop = { viewModel.stopVisible() },
-            )
-            else -> IdleView(
-                state = st,
-                onNameChange = { viewModel.setDisplayName(it) },
-                onMakeVisible = { showVisiblePasswordDialog = true },
-                onRefreshNearby = { viewModel.refreshStandby() },
-                onSelectAudioOutput = { viewModel.setAudioOutput(it) },
-                onConnectRider = { rider ->
-                    if (rider.isPaired) {
-                        viewModel.connectToRider(rider)
-                    } else {
-                        viewModel.clearAuthFeedback()
-                        selectedRiderForPair = rider
-                    }
+        if (activeTab == IntercomTab.GROUP && groupController != null && groupState != null) {
+            GroupIntercomSection(
+                state = groupState,
+                riderName = st.displayName,
+                onCreateGroup = { gName, pin -> groupController.createGroup(gName, pin) },
+                onJoinGroup = { group, pin -> groupController.joinGroup(group, pin) },
+                onRefreshGroups = { groupController.refreshGroups() },
+                onStartScanning = { groupController.startScanning() },
+                onStopScanning = { groupController.stopScanning() },
+                onToggleMute = { groupController.toggleMute() },
+                onSelectAudioOutput = {
+                    groupController.setAudioOutput(it)
+                    viewModel.setAudioOutput(it)
                 },
-                onOpenLoopbackDebug = if (debugTaps >= 5 || st.loopbackActive) onOpenLoopbackDebug else null,
+                onLeaveOrEnd = { groupController.leaveOrEndGroup() },
+                onClearFeedback = { groupController.clearFeedback() },
             )
+        } else {
+            when {
+                st.isSessionActive -> SessionView(
+                    state = st,
+                    onToggleMute = { viewModel.toggleMute() },
+                    onSelectAudioOutput = { viewModel.setAudioOutput(it) },
+                    onEndSession = { viewModel.endSession() },
+                )
+                st.mode == IntercomMode.VISIBLE -> VisibleView(
+                    displayName = st.displayName,
+                    remainingSec = st.visibleRemainingSec,
+                    failedAttempts = st.visibleFailedAttempts,
+                    onStop = { viewModel.stopVisible() },
+                )
+                else -> IdleView(
+                    state = st,
+                    onNameChange = { viewModel.setDisplayName(it) },
+                    onMakeVisible = { showVisiblePasswordDialog = true },
+                    onRefreshNearby = { viewModel.refreshStandby() },
+                    onSelectAudioOutput = { viewModel.setAudioOutput(it) },
+                    onConnectRider = { rider ->
+                        if (rider.isPaired) {
+                            viewModel.connectToRider(rider)
+                        } else {
+                            viewModel.clearAuthFeedback()
+                            selectedRiderForPair = rider
+                        }
+                    },
+                    onOpenLoopbackDebug = if (debugTaps >= 5 || st.loopbackActive) onOpenLoopbackDebug else null,
+                )
+            }
         }
     }
 }
@@ -576,7 +657,45 @@ private fun SessionView(
 }
 
 @Composable
-private fun AudioOutputSelectorCard(
+private fun IntercomModeTabButton(
+    label: String,
+    selected: Boolean,
+    isLive: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    OutlinedButton(
+        onClick = onClick,
+        border = BorderStroke(
+            width = if (selected) 2.dp else 1.dp,
+            color = if (selected) RideColors.BlueAccent else RideColors.TextSecondary.copy(alpha = 0.35f),
+        ),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = if (selected) RideColors.BlueStart.copy(alpha = 0.25f) else RideColors.Surface,
+            contentColor = if (selected) Color.White else RideColors.TextSecondary,
+        ),
+        shape = RoundedCornerShape(12.dp),
+        modifier = modifier.height(46.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (isLive) {
+                Box(modifier = Modifier.size(8.dp).background(Color(0xFF4ADE80), CircleShape))
+            }
+            Text(
+                text = label,
+                fontSize = 14.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun AudioOutputSelectorCard(
     selected: IntercomAudioOutput,
     activeLabel: String,
     containerColor: Color,
@@ -649,7 +768,7 @@ private fun AudioOutputSelectorCard(
 }
 
 @Composable
-private fun BatteryPill(
+internal fun BatteryPill(
     label: String,
     percent: Int?,
     accent: Color,
@@ -676,7 +795,7 @@ private fun BatteryPill(
     }
 }
 
-private fun formatDuration(totalSec: Long): String {
+internal fun formatDuration(totalSec: Long): String {
     val hrs = totalSec / 3600L
     val mins = (totalSec % 3600L) / 60L
     val secs = totalSec % 60L

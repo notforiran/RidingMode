@@ -79,6 +79,7 @@ class AppGraph(
     val coordinator: RideCoordinator,
     val notificationBridge: NotificationBridge,
     val intercomController: IntercomController,
+    val groupIntercomController: com.ridemode.app.intercom.group.GroupIntercomController,
     val activityVisible: AtomicBoolean = AtomicBoolean(false),
 )
 
@@ -270,7 +271,10 @@ class RideApp : Application() {
                 callObserver.stop()
             }
         }
-        val intercomController = IntercomController(
+        lateinit var groupIntercomController: com.ridemode.app.intercom.group.GroupIntercomController
+        lateinit var intercomController: IntercomController
+
+        intercomController = IntercomController(
             log = intercomLog,
             scope = appScope,
             preconditionsProvider = { IntercomPermissions.check(this) },
@@ -282,6 +286,35 @@ class RideApp : Application() {
             systemBridge = systemBridge,
             initialAudioOutput = settingsFlow.value.intercomAudioOutput,
             onPersistAudioOutput = { out -> appScope.launch { settingsRepo.setIntercomAudioOutput(out) } },
+            onBeforeStartDuoSession = {
+                if (groupIntercomController.state.value.isSessionActive) {
+                    groupIntercomController.leaveOrEndGroup(restoreAssistant = false)
+                }
+            },
+        )
+        val groupAudioPipeline = com.ridemode.app.intercom.group.GroupAudioPipeline(
+            routeManager = intercomRouteManager,
+            log = intercomLog,
+            inputSourceProvider = { settingsFlow.value.inputSource },
+        )
+        val groupNearbyTransport = com.ridemode.app.intercom.group.GroupNearbyTransport(this)
+        groupIntercomController = com.ridemode.app.intercom.group.GroupIntercomController(
+            log = intercomLog,
+            scope = appScope,
+            preconditionsProvider = { IntercomPermissions.check(this) },
+            startForegroundService = { startForegroundService(IntercomService.startIntent(this)) },
+            transport = groupNearbyTransport,
+            audioPipeline = groupAudioPipeline,
+            systemBridge = systemBridge,
+            localDeviceIdHexProvider = { pairStore.deviceIdHex() },
+            displayNameProvider = { intercomController.state.value.displayName },
+            initialAudioOutput = settingsFlow.value.intercomAudioOutput,
+            onPersistAudioOutput = { out -> appScope.launch { settingsRepo.setIntercomAudioOutput(out) } },
+            onBeforeStartGroupSession = {
+                if (intercomController.state.value.isSessionActive) {
+                    intercomController.endSessionWithoutAssistantRestore()
+                }
+            },
         )
         appScope.launch {
             settingsFlow
@@ -290,6 +323,9 @@ class RideApp : Application() {
                 .collect { out ->
                     if (intercomController.state.value.audioOutput != out) {
                         intercomController.setAudioOutput(out, persist = false)
+                    }
+                    if (groupIntercomController.state.value.audioOutput != out) {
+                        groupIntercomController.setAudioOutput(out, persist = false)
                     }
                 }
         }
@@ -308,6 +344,7 @@ class RideApp : Application() {
             coordinator = coordinator,
             notificationBridge = notificationBridge,
             intercomController = intercomController,
+            groupIntercomController = groupIntercomController,
             activityVisible = activityVisibleFlag,
         )
         // Pre-warm TTS, live audio-route monitor, and Vosk asset unpack (no mic/service active)

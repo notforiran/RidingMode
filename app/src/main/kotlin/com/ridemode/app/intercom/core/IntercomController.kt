@@ -20,6 +20,7 @@ import com.ridemode.app.intercom.security.PairingCrypto
 import com.ridemode.app.intercom.security.StoredPairedRider
 import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,6 +30,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Isolation bridge between the Intercom module and Ride Mode v1.0 / system phone services (§10).
@@ -62,6 +64,9 @@ class IntercomController(
     private val nowMonoMs: () -> Long = { SystemClock.elapsedRealtime() },
     initialAudioOutput: IntercomAudioOutput = IntercomAudioOutput.AUTO,
     private val onPersistAudioOutput: (IntercomAudioOutput) -> Unit = {},
+    private val onBeforeStartDuoSession: () -> Unit = {},
+    private val connectNegotiationTimeoutMs: Long = CONNECT_NEGOTIATION_TIMEOUT_MS,
+    private val authHandshakeTimeoutMs: Long = AUTH_HANDSHAKE_TIMEOUT_MS,
 ) : TransportListener {
 
     private val _state = MutableStateFlow(
@@ -102,6 +107,13 @@ class IntercomController(
     @Volatile private var activeEndpointId: String? = null
     @Volatile private var activeReconnectAttempt: ReconnectAttempt? = null
     @Volatile private var reconnectFailureStreak: Int = 0
+    @Volatile private var searchingSinceMonoMs: Long = 0L
+    @Volatile private var lastLoggedAdvState: Boolean? = null
+    @Volatile private var lastLoggedDiscState: Boolean? = null
+    @Volatile private var lastSampledPingLogMonoMs: Long = 0L
+    @Volatile private var lastLoggedRoleCode: Long = 0L
+    @Volatile private var reconnectAttemptCounter: Long = 0L
+    @Volatile private var sessionEpoch: Int = 0
     @Volatile private var consecutiveHighRttCount: Int = 0
     @Volatile private var lastCongestionFlushMonoMs: Long = 0L
     @Volatile private var isSessionRunning: Boolean = false
@@ -411,6 +423,7 @@ class IntercomController(
             transport?.startAdvertising(PairingCrypto.encodeReconnectEndpointInfo(storedPeer.pairKey))
         }
 
+        onBeforeStartDuoSession()
         pendingAssistantRestore = false
         musicWasPlayingBeforeSession = systemBridge.isMusicPlaying()
         assistantWasActive = systemBridge.isAssistantActive()
@@ -419,8 +432,15 @@ class IntercomController(
         }
 
         isSessionRunning = true
+        sessionEpoch++
         sessionTargetPeer = storedPeer
         reconnectFailureStreak = 0
+        reconnectAttemptCounter = 0L
+        searchingSinceMonoMs = nowMonoMs()
+        lastLoggedAdvState = null
+        lastLoggedDiscState = null
+        lastLoggedRoleCode = 0L
+        lastSampledPingLogMonoMs = 0L
         consecutiveHighRttCount = 0
         lastCongestionFlushMonoMs = 0L
         activeEndpointId = null
@@ -431,6 +451,7 @@ class IntercomController(
             peer = storedPeer,
             localNonce = PairingCrypto.randomBytes(PairingCrypto.NONCE_BYTES),
             isInitiator = true,
+            startedMonoMs = nowMonoMs(),
         )
         activeReconnectAttempt = attempt
 
@@ -453,11 +474,12 @@ class IntercomController(
         }
         log.event(DiagCode.INTERCOM_SESSION_START)
         startForegroundService()
-        startReconnectAuthWatchdog(rider.endpointId)
+        startReconnectAuthWatchdog(rider.endpointId, phase = WatchdogPhase.CONNECT_NEGOTIATION)
 
         val advInfo = buildStandbyEndpointInfo(acceptingNewPairs = false)
         transport?.requestConnection(advInfo, rider.endpointId) { ok ->
             if (!ok && isSessionRunning && activeReconnectAttempt?.endpointId == rider.endpointId) {
+                log.event(DiagCode.INTERCOM_DROP_REASON, Outcome.REJECTED, DROP_REASON_REQ_FAILED)
                 handleSessionLinkDown(immediateRetry = true)
             }
         }
@@ -549,6 +571,7 @@ class IntercomController(
         transport?.stopAdvertising()
         transport?.stopAllEndpoints()
 
+        onBeforeStartDuoSession()
         pendingAssistantRestore = false
         musicWasPlayingBeforeSession = systemBridge.isMusicPlaying()
         assistantWasActive = systemBridge.isAssistantActive()
@@ -557,8 +580,15 @@ class IntercomController(
         }
 
         isSessionRunning = true
+        sessionEpoch++
         sessionTargetPeer = target
         reconnectFailureStreak = 0
+        reconnectAttemptCounter = 0L
+        searchingSinceMonoMs = nowMonoMs()
+        lastLoggedAdvState = null
+        lastLoggedDiscState = null
+        lastLoggedRoleCode = 0L
+        lastSampledPingLogMonoMs = 0L
         activeEndpointId = null
         activeReconnectAttempt = null
         linkStateMachine.reset()
@@ -767,6 +797,7 @@ class IntercomController(
         val epToNotify = if (wasRunning && linkStateMachine.handshakeOk) activeEndpointId else null
 
         isSessionRunning = false
+        sessionEpoch++
         sessionSetupJob?.cancel()
         sessionSetupJob = null
         reconnectJob?.cancel()
@@ -928,30 +959,40 @@ class IntercomController(
         }
 
         if (isSessionRunning && st.mode == IntercomMode.SEARCHING && activeReconnectAttempt == null) {
-            val matchedPeer = match?.pairedPeer ?: return
+            val matchedPeer = match?.pairedPeer ?: run {
+                log.event(DiagCode.INTERCOM_PEER_REJECTED, Outcome.REJECTED, PEER_REJ_UNKNOWN)
+                return
+            }
             val targetPeer = sessionTargetPeer
             if (targetPeer != null && !targetPeer.peerIdHex.equals(matchedPeer.peerIdHex, ignoreCase = true)) {
                 PairingCrypto.wipe(matchedPeer.pairKey)
+                log.event(DiagCode.INTERCOM_PEER_REJECTED, Outcome.REJECTED, PEER_REJ_WRONG_TARGET)
                 return
             }
             val isStdInitiator = PairingCrypto.isInitiator(pairStore?.deviceIdHex().orEmpty(), matchedPeer.peerIdHex)
             val allowInitialStandbyRetry = !st.hasEverConnected && match.isStandbyPayload
-            if (!isStdInitiator && !allowInitialStandbyRetry) {
+            val waitedMs = (nowMonoMs() - searchingSinceMonoMs).coerceAtLeast(0L)
+            val allowFallbackDial = st.hasEverConnected && waitedMs >= RESPONDER_FALLBACK_DIAL_MS
+            if (!isStdInitiator && !allowInitialStandbyRetry && !allowFallbackDial) {
                 PairingCrypto.wipe(matchedPeer.pairKey)
+                log.event(DiagCode.INTERCOM_PEER_REJECTED, Outcome.REJECTED, PEER_REJ_ROLE_SKIP)
                 return
             }
+            log.event(DiagCode.INTERCOM_PEER_FOUND, Outcome.OK, waitedMs)
 
             activeReconnectAttempt = ReconnectAttempt(
                 endpointId = endpointId,
                 peer = matchedPeer,
                 localNonce = PairingCrypto.randomBytes(PairingCrypto.NONCE_BYTES),
                 isInitiator = true,
+                startedMonoMs = nowMonoMs(),
             )
             transport?.stopDiscovery()
             val myTokenInfo = PairingCrypto.encodeReconnectEndpointInfo(matchedPeer.pairKey)
-            startReconnectAuthWatchdog(endpointId)
+            startReconnectAuthWatchdog(endpointId, phase = WatchdogPhase.CONNECT_NEGOTIATION)
             transport?.requestConnection(myTokenInfo, endpointId) { ok ->
                 if (!ok && activeReconnectAttempt?.endpointId == endpointId) {
+                    log.event(DiagCode.INTERCOM_DROP_REASON, Outcome.REJECTED, DROP_REASON_REQ_FAILED)
                     handleSessionLinkDown()
                 }
             }
@@ -1004,18 +1045,21 @@ class IntercomController(
                 if (!isIncomingConnection && existing != null && existing.endpointId == endpointId) {
                     existing.authBind = authBind.copyOf()
                     linkStateMachine.onTransportConnected()
+                    log.event(DiagCode.INTERCOM_CONN_INIT, Outcome.OK, 2L)
                     transport?.stopDiscovery()
                     transport?.stopAdvertising()
                     transport?.acceptConnection(endpointId)
                 } else if (isIncomingConnection && activeEndpointId == null) {
                     val matched = matchEndpointInfo(endpointInfo)?.pairedPeer
                     if (matched == null) {
+                        log.event(DiagCode.INTERCOM_PEER_REJECTED, Outcome.REJECTED, PEER_REJ_UNKNOWN)
                         transport?.rejectConnection(endpointId)
                         return
                     }
                     val target = sessionTargetPeer
                     if (target != null && !target.peerIdHex.equals(matched.peerIdHex, ignoreCase = true)) {
                         PairingCrypto.wipe(matched.pairKey)
+                        log.event(DiagCode.INTERCOM_PEER_REJECTED, Outcome.REJECTED, PEER_REJ_WRONG_TARGET)
                         transport?.rejectConnection(endpointId)
                         return
                     }
@@ -1038,20 +1082,24 @@ class IntercomController(
                         localNonce = PairingCrypto.randomBytes(PairingCrypto.NONCE_BYTES),
                         isInitiator = false,
                         authBind = authBind.copyOf(),
+                        startedMonoMs = nowMonoMs(),
                     )
                     activeReconnectAttempt = respAttempt
                     linkStateMachine.onTransportConnected()
-                    startReconnectAuthWatchdog(endpointId)
+                    log.event(DiagCode.INTERCOM_CONN_INIT, Outcome.OK, 1L)
+                    startReconnectAuthWatchdog(endpointId, phase = WatchdogPhase.CONNECT_NEGOTIATION)
                     transport?.stopDiscovery()
                     transport?.stopAdvertising()
                     transport?.acceptConnection(endpointId)
                 } else {
+                    log.event(DiagCode.INTERCOM_PEER_REJECTED, Outcome.REJECTED, PEER_REJ_BUSY)
                     transport?.rejectConnection(endpointId)
                 }
             }
             !isSessionRunning && currentMode == IntercomMode.IDLE && isIncomingConnection -> {
                 if (!systemBridge.isActivityVisible()) {
                     // Android 14/15 forbids starting a microphone FGS from background/locked screen.
+                    log.event(DiagCode.INTERCOM_PEER_REJECTED, Outcome.REJECTED, PEER_REJ_BG_BLOCKED)
                     transport?.rejectConnection(endpointId)
                     return
                 }
@@ -1065,12 +1113,14 @@ class IntercomController(
                 if (err != null) {
                     val peerLabel = matched.peerName
                     PairingCrypto.wipe(matched.pairKey)
+                    log.event(DiagCode.INTERCOM_PEER_REJECTED, Outcome.REJECTED, PEER_REJ_PRECOND)
                     transport?.rejectConnection(endpointId)
                     _state.update {
                         it.copy(authFeedback = "$peerLabel tried to connect — ${err.message}")
                     }
                     return
                 }
+                onBeforeStartDuoSession()
                 delayedStopJob?.cancel()
                 delayedStopJob = null
                 standbyBucketJob?.cancel()
@@ -1086,8 +1136,15 @@ class IntercomController(
                 }
 
                 isSessionRunning = true
+                sessionEpoch++
                 sessionTargetPeer = matched
                 reconnectFailureStreak = 0
+                reconnectAttemptCounter = 0L
+                searchingSinceMonoMs = nowMonoMs()
+                lastLoggedAdvState = null
+                lastLoggedDiscState = null
+                lastLoggedRoleCode = 0L
+                lastSampledPingLogMonoMs = 0L
                 activeEndpointId = null
                 linkStateMachine.reset()
                 toneArbiter.reset()
@@ -1097,6 +1154,7 @@ class IntercomController(
                     localNonce = PairingCrypto.randomBytes(PairingCrypto.NONCE_BYTES),
                     isInitiator = false,
                     authBind = authBind.copyOf(),
+                    startedMonoMs = nowMonoMs(),
                 )
                 linkStateMachine.onTransportConnected()
 
@@ -1119,7 +1177,7 @@ class IntercomController(
                 }
                 log.event(DiagCode.INTERCOM_SESSION_START)
                 startForegroundService()
-                startReconnectAuthWatchdog(endpointId)
+                startReconnectAuthWatchdog(endpointId, phase = WatchdogPhase.CONNECT_NEGOTIATION)
                 transport?.stopDiscovery()
                 transport?.stopAdvertising()
                 transport?.acceptConnection(endpointId)
@@ -1127,6 +1185,49 @@ class IntercomController(
             else -> {
                 transport?.rejectConnection(endpointId)
             }
+        }
+    }
+
+    override fun onConnectionResultWithCode(endpointId: String, success: Boolean, statusCode: Int) {
+        if (isSessionRunning && activeReconnectAttempt?.endpointId == endpointId) {
+            log.event(
+                DiagCode.INTERCOM_CONN_RESULT,
+                if (success) Outcome.OK else Outcome.REJECTED,
+                statusCode.toLong().coerceAtLeast(0L),
+            )
+        }
+        onConnectionResult(endpointId, success)
+    }
+
+    override fun onAdvertisingResult(ok: Boolean, statusCode: Int) {
+        if (!isSessionRunning) return
+        if (ok) {
+            if (lastLoggedAdvState != true) {
+                lastLoggedAdvState = true
+                log.event(DiagCode.INTERCOM_ADV_START, Outcome.OK, statusCode.toLong().coerceAtLeast(0L))
+            }
+        } else {
+            lastLoggedAdvState = false
+            log.event(DiagCode.INTERCOM_ADV_FAIL, Outcome.ERROR, statusCode.toLong().coerceAtLeast(0L))
+        }
+    }
+
+    override fun onDiscoveryResult(ok: Boolean, statusCode: Int) {
+        if (!isSessionRunning) return
+        if (ok) {
+            if (lastLoggedDiscState != true) {
+                lastLoggedDiscState = true
+                log.event(DiagCode.INTERCOM_DISC_START, Outcome.OK, statusCode.toLong().coerceAtLeast(0L))
+            }
+        } else {
+            lastLoggedDiscState = false
+            log.event(DiagCode.INTERCOM_DISC_FAIL, Outcome.ERROR, statusCode.toLong().coerceAtLeast(0L))
+        }
+    }
+
+    override fun onRequestConnectionResult(endpointId: String, ok: Boolean, statusCode: Int) {
+        if (!ok && isSessionRunning && activeReconnectAttempt?.endpointId == endpointId) {
+            log.event(DiagCode.INTERCOM_CONN_REQ_FAIL, Outcome.ERROR, statusCode.toLong().coerceAtLeast(0L))
         }
     }
 
@@ -1169,10 +1270,13 @@ class IntercomController(
         val rec = activeReconnectAttempt
         if (isSessionRunning && rec != null && rec.endpointId == endpointId) {
             if (!success) {
+                log.event(DiagCode.INTERCOM_DROP_REASON, Outcome.REJECTED, DROP_REASON_CONN_RESULT_FAIL)
                 val immediate = !_state.value.hasEverConnected && reconnectFailureStreak == 0
                 handleSessionLinkDown(immediateRetry = immediate)
                 return
             }
+            // Transport connected! Restart watchdog specifically for the cryptographic handshake phase.
+            startReconnectAuthWatchdog(endpointId, phase = WatchdogPhase.AUTH_HANDSHAKE)
             // Mark activeEndpointId immediately so early RX streams can be buffered cleanly until handshakeOk.
             activeEndpointId = endpointId
             if (!rec.isInitiator) {
@@ -1208,6 +1312,7 @@ class IntercomController(
 
         if (supersededEndpointIds.remove(endpointId)) return
         if (isSessionRunning && (activeEndpointId == endpointId || activeReconnectAttempt?.endpointId == endpointId)) {
+            log.event(DiagCode.INTERCOM_DROP_REASON, Outcome.REJECTED, DROP_REASON_DISCONNECTED)
             if (linkStateMachine.onTransportDisconnected()) {
                 onLinkLostTransition()
             }
@@ -1217,8 +1322,11 @@ class IntercomController(
 
     override fun onBandwidthChanged(endpointId: String, quality: LinkQuality) {
         if (isSessionRunning && (endpointId == activeEndpointId || endpointId == activeReconnectAttempt?.endpointId)) {
+            val prev = _state.value.linkQuality
             _state.update { it.copy(linkQuality = quality) }
-            log.event(DiagCode.INTERCOM_BW_CHANGED)
+            if (prev != quality) {
+                log.event(DiagCode.INTERCOM_BW_CHANGED, Outcome.OK, quality.ordinal.toLong())
+            }
         }
     }
 
@@ -1239,6 +1347,7 @@ class IntercomController(
             }
             is ControlMessage.Reject -> {
                 if (isSessionRunning && activeReconnectAttempt?.endpointId == endpointId) {
+                    log.event(DiagCode.INTERCOM_DROP_REASON, Outcome.REJECTED, DROP_REASON_REMOTE_REJECT)
                     handleSessionLinkDown()
                 } else {
                     handleReject(endpointId, msg)
@@ -1266,12 +1375,18 @@ class IntercomController(
                     val now = nowMonoMs()
                     val rtt = (now - msg.echoMonoMs).coerceAtLeast(0L)
                     _state.update { it.copy(lastRttMs = rtt) }
-                    log.event(DiagCode.INTERCOM_PING_RTT, Outcome.OK, rtt)
+                    // Compact telemetry: log immediately on abnormal RTT (>=250ms), else sample once per 60s.
+                    val isHighRtt = rtt >= ABNORMAL_RTT_LOG_MS
+                    if (isHighRtt || now - lastSampledPingLogMonoMs >= PING_SAMPLE_INTERVAL_MS) {
+                        lastSampledPingLogMonoMs = now
+                        log.event(DiagCode.INTERCOM_PING_RTT, Outcome.OK, rtt)
+                    }
 
                     if (rtt > SEVERE_RTT_THRESHOLD_MS) {
                         consecutiveHighRttCount++
                         if (consecutiveHighRttCount >= SEVERE_RTT_CONSECUTIVE_LIMIT) {
                             consecutiveHighRttCount = 0
+                            log.event(DiagCode.INTERCOM_DROP_REASON, Outcome.REJECTED, DROP_REASON_HIGH_RTT)
                             onLinkLostTransition()
                             handleSessionLinkDown()
                         }
@@ -1336,6 +1451,7 @@ class IntercomController(
 
     override fun onSendFailed(endpointId: String) {
         if (isSessionRunning && (activeEndpointId == endpointId || activeReconnectAttempt?.endpointId == endpointId)) {
+            log.event(DiagCode.INTERCOM_DROP_REASON, Outcome.REJECTED, DROP_REASON_SEND_FAILED)
             if (linkStateMachine.onTransportDisconnected()) {
                 onLinkLostTransition()
             }
@@ -1352,9 +1468,11 @@ class IntercomController(
                 delay(500L)
                 if (!isSessionRunning) break
                 if (linkStateMachine.evaluateTimeout(nowMonoMs())) {
+                    log.event(DiagCode.INTERCOM_DROP_REASON, Outcome.REJECTED, DROP_REASON_HB_TIMEOUT)
                     onLinkLostTransition()
                     handleSessionLinkDown()
                 } else if (linkStateMachine.isStalledBeforeUp(nowMonoMs())) {
+                    log.event(DiagCode.INTERCOM_DROP_REASON, Outcome.REJECTED, DROP_REASON_STALLED_PRE_UP)
                     handleSessionLinkDown()
                 }
                 deliverDueTone()
@@ -1375,6 +1493,9 @@ class IntercomController(
 
     private fun onLinkUpTransition() {
         reconnectFailureStreak = 0
+        reconnectAttemptCounter = 0L
+        lastLoggedAdvState = null
+        lastLoggedDiscState = null
         consecutiveHighRttCount = 0
         log.event(DiagCode.INTERCOM_LINK_UP)
         _state.update {
@@ -1442,6 +1563,7 @@ class IntercomController(
 
     private fun handleSessionLinkDown(immediateRetry: Boolean = false) {
         if (!isSessionRunning) return
+        val epoch = ++sessionEpoch
         reconnectAuthTimeoutJob?.cancel()
         reconnectAuthTimeoutJob = null
         supervisionJob?.cancel()
@@ -1456,8 +1578,16 @@ class IntercomController(
         activeReconnectAttempt = null
         consecutiveHighRttCount = 0
         lastCongestionFlushMonoMs = 0L
+        searchingSinceMonoMs = nowMonoMs()
+        lastLoggedAdvState = null
+        lastLoggedDiscState = null
         linkStateMachine.reset()
-        audioPipeline?.stopStreamsKeepPlayout()
+        // Move blocking rxThread.join(500ms) off the Main thread so reconnect never stalls.
+        scope.launch(Dispatchers.IO) {
+            if (isSessionRunning && sessionEpoch == epoch) {
+                audioPipeline?.stopStreamsKeepPlayout()
+            }
+        }
         transport?.stopAllEndpoints()
 
         val peerName = sessionTargetPeer?.peerName ?: pairStore?.listRiders()?.firstOrNull()?.peerName ?: _state.value.activePeerName
@@ -1473,12 +1603,21 @@ class IntercomController(
         scheduleReconnectSearch(immediate = immediateRetry)
     }
 
-    private fun startReconnectAuthWatchdog(endpointId: String) {
+    private fun startReconnectAuthWatchdog(
+        endpointId: String,
+        phase: WatchdogPhase = WatchdogPhase.CONNECT_NEGOTIATION,
+    ) {
         reconnectAuthTimeoutJob?.cancel()
+        val timeoutMs = when (phase) {
+            WatchdogPhase.CONNECT_NEGOTIATION -> connectNegotiationTimeoutMs
+            WatchdogPhase.AUTH_HANDSHAKE -> authHandshakeTimeoutMs
+        }
         reconnectAuthTimeoutJob = scope.launch {
-            delay(5_000L)
-            if (isSessionRunning && !linkStateMachine.handshakeOk && activeReconnectAttempt?.endpointId == endpointId) {
-                log.event(DiagCode.INTERCOM_RECONNECT_ATTEMPT, Outcome.REJECTED)
+            delay(timeoutMs)
+            val attempt = activeReconnectAttempt
+            if (isSessionRunning && !linkStateMachine.handshakeOk && attempt?.endpointId == endpointId) {
+                val elapsed = (nowMonoMs() - attempt.startedMonoMs).coerceAtLeast(0L)
+                log.event(DiagCode.INTERCOM_AUTH_TIMEOUT, Outcome.REJECTED, elapsed)
                 val immediate = !_state.value.hasEverConnected && reconnectFailureStreak == 0
                 handleSessionLinkDown(immediateRetry = immediate)
             }
@@ -1492,7 +1631,10 @@ class IntercomController(
             if (!immediate) {
                 val backoffMs = backoffMillisForAttempt(reconnectFailureStreak)
                 reconnectFailureStreak++
-                log.event(DiagCode.INTERCOM_RECONNECT_ATTEMPT)
+                val attemptNo = ++reconnectAttemptCounter
+                if (shouldLogReconnectAttempt(attemptNo)) {
+                    log.event(DiagCode.INTERCOM_RECONNECT_ATTEMPT, Outcome.OK, attemptNo)
+                }
                 delay(backoffMs)
             } else {
                 // Brief yield after stopAllEndpoints() if restarting.
@@ -1503,45 +1645,61 @@ class IntercomController(
             val store = pairStore ?: return@launch
             val peer = sessionTargetPeer ?: store.allStoredRiders().firstOrNull() ?: return@launch
             val isInit = PairingCrypto.isInitiator(store.deviceIdHex(), peer.peerIdHex)
+            val roleCode = if (isInit) ROLE_INITIATOR else ROLE_RESPONDER
+            if (lastLoggedRoleCode != roleCode) {
+                lastLoggedRoleCode = roleCode
+                log.event(DiagCode.INTERCOM_RECONNECT_ROLE, Outcome.OK, roleCode)
+            }
 
             if (isInit) {
-                var discOk = true
-                transport?.startDiscovery { ok -> discOk = ok }
-                // Refresh discovery every 10 s (or retry in 1.2 s on failure) while searching,
-                // avoiding 45 s blind stalls when endpoints or radios settle out of sync.
+                // Continuous discovery refreshed gently every 45s (avoids Android BLE 5-scan/30s throttle).
+                // On failure, await async callback accurately and retry in 1.5s.
                 while (isSessionRunning && _state.value.mode == IntercomMode.SEARCHING && activeReconnectAttempt == null) {
-                    delay(if (discOk) 10_000L else 1_200L)
-                    if (isSessionRunning && _state.value.mode == IntercomMode.SEARCHING && activeReconnectAttempt == null) {
-                        discOk = true
-                        transport?.startDiscovery { ok -> discOk = ok }
-                    }
+                    val discOk = startDiscoveryAwait()
+                    val waitMs = if (discOk) DISCOVERY_REFRESH_MS else RADIO_RETRY_MS
+                    delay(waitMs)
                 }
             } else {
-                var advOk = true
-                var discOk = true
+                // Responder: keep advertising refreshed every 60s (or bucket change / failure),
+                // AND keep gentle discovery active so either side can recover if one radio stalls.
                 var currentBucket = Math.floorDiv(System.currentTimeMillis(), PairingCrypto.RECONNECT_BUCKET_MS)
-                transport?.startAdvertising(PairingCrypto.encodeReconnectEndpointInfo(peer.pairKey)) { ok -> advOk = ok }
-                val needStandbyDiscovery = !_state.value.hasEverConnected
-                if (needStandbyDiscovery) {
-                    transport?.startDiscovery { ok -> discOk = ok }
-                }
+                var lastDiscAtMs = 0L
                 while (isSessionRunning && _state.value.mode == IntercomMode.SEARCHING && activeReconnectAttempt == null) {
-                    val waitMs = if (!advOk || (needStandbyDiscovery && !discOk)) 1_200L else if (needStandbyDiscovery) 10_000L else 30_000L
+                    val advOk = startAdvertisingAwait(PairingCrypto.encodeReconnectEndpointInfo(peer.pairKey))
+                    val nowMono = nowMonoMs()
+            val needDiscRefresh = lastDiscAtMs == 0L || (nowMono - lastDiscAtMs) >= DISCOVERY_REFRESH_MS
+            val discOk = if (needDiscRefresh) {
+                lastDiscAtMs = nowMono
+                val ok = startDiscoveryAwait()
+                if (!ok) lastDiscAtMs = 0L
+                ok
+            } else {
+                true
+            }
+                    val waitMs = if (!advOk || !discOk) RADIO_RETRY_MS else ADVERTISING_REFRESH_MS
                     delay(waitMs)
                     if (!isSessionRunning || activeReconnectAttempt != null || _state.value.mode != IntercomMode.SEARCHING) break
                     val nextBucket = Math.floorDiv(System.currentTimeMillis(), PairingCrypto.RECONNECT_BUCKET_MS)
-                    if (!advOk || nextBucket != currentBucket) {
+                    if (nextBucket != currentBucket) {
                         currentBucket = nextBucket
-                        advOk = true
-                        transport?.startAdvertising(PairingCrypto.encodeReconnectEndpointInfo(peer.pairKey)) { ok -> advOk = ok }
-                    }
-                    if (!_state.value.hasEverConnected) {
-                        discOk = true
-                        transport?.startDiscovery { ok -> discOk = ok }
                     }
                 }
             }
         }
+    }
+
+    private suspend fun startAdvertisingAwait(info: ByteArray): Boolean {
+        val tr = transport ?: return false
+        val deferred = CompletableDeferred<Boolean>()
+        tr.startAdvertising(info) { ok -> deferred.complete(ok) }
+        return withTimeoutOrNull(RADIO_CALLBACK_TIMEOUT_MS) { deferred.await() } ?: false
+    }
+
+    private suspend fun startDiscoveryAwait(): Boolean {
+        val tr = transport ?: return false
+        val deferred = CompletableDeferred<Boolean>()
+        tr.startDiscovery { ok -> deferred.complete(ok) }
+        return withTimeoutOrNull(RADIO_CALLBACK_TIMEOUT_MS) { deferred.await() } ?: false
     }
 
     private fun maybeResumeStandbyAfterDelay() {
@@ -1682,6 +1840,7 @@ class IntercomController(
                 authBind = attempt.authBind,
             )
             if (!PairingCrypto.constantTimeEquals(expectedInit, msg.mac)) {
+                log.event(DiagCode.INTERCOM_DROP_REASON, Outcome.REJECTED, DROP_REASON_BAD_PROOF)
                 transport?.sendBytes(endpointId, ControlProtocol.encode(ControlMessage.Reject(RejectReason.BAD_PROOF)))
                 handleSessionLinkDown()
                 return
@@ -1703,6 +1862,8 @@ class IntercomController(
                 }
             }
             transport?.stopAdvertising()
+            val hsElapsed = (nowMonoMs() - attempt.startedMonoMs).coerceAtLeast(0L)
+            log.event(DiagCode.INTERCOM_HANDSHAKE_OK, Outcome.OK, hsElapsed)
             linkStateMachine.onHandshakeVerified(nowMonoMs())
             startSupervisionAndStreams(endpointId)
         } finally {
@@ -1726,6 +1887,7 @@ class IntercomController(
                 authBind = attempt.authBind,
             )
             if (!PairingCrypto.constantTimeEquals(expectedResp, msg.mac)) {
+                log.event(DiagCode.INTERCOM_DROP_REASON, Outcome.REJECTED, DROP_REASON_BAD_PROOF)
                 handleSessionLinkDown()
                 return
             }
@@ -1736,6 +1898,8 @@ class IntercomController(
                     s.copy(pairedRiders = store.listRiders(), activePeerName = cleanPeerName)
                 }
             }
+            val hsElapsed = (nowMonoMs() - attempt.startedMonoMs).coerceAtLeast(0L)
+            log.event(DiagCode.INTERCOM_HANDSHAKE_OK, Outcome.OK, hsElapsed)
             linkStateMachine.onHandshakeVerified(nowMonoMs())
             startSupervisionAndStreams(endpointId)
         } finally {
@@ -2050,6 +2214,36 @@ class IntercomController(
     }
 
     companion object {
+        const val CONNECT_NEGOTIATION_TIMEOUT_MS = 18_000L
+        const val AUTH_HANDSHAKE_TIMEOUT_MS = 8_000L
+        const val DISCOVERY_REFRESH_MS = 45_000L
+        const val ADVERTISING_REFRESH_MS = 60_000L
+        const val RADIO_RETRY_MS = 1_500L
+        const val RADIO_CALLBACK_TIMEOUT_MS = 3_000L
+        const val RESPONDER_FALLBACK_DIAL_MS = 20_000L
+        const val ABNORMAL_RTT_LOG_MS = 250L
+        const val PING_SAMPLE_INTERVAL_MS = 60_000L
+
+        const val ROLE_INITIATOR = 1L
+        const val ROLE_RESPONDER = 2L
+
+        const val PEER_REJ_UNKNOWN = 1L
+        const val PEER_REJ_WRONG_TARGET = 2L
+        const val PEER_REJ_ROLE_SKIP = 3L
+        const val PEER_REJ_BUSY = 4L
+        const val PEER_REJ_BG_BLOCKED = 5L
+        const val PEER_REJ_PRECOND = 6L
+
+        const val DROP_REASON_HB_TIMEOUT = 1L
+        const val DROP_REASON_HIGH_RTT = 2L
+        const val DROP_REASON_DISCONNECTED = 3L
+        const val DROP_REASON_SEND_FAILED = 4L
+        const val DROP_REASON_STALLED_PRE_UP = 5L
+        const val DROP_REASON_BAD_PROOF = 6L
+        const val DROP_REASON_REMOTE_REJECT = 7L
+        const val DROP_REASON_REQ_FAILED = 8L
+        const val DROP_REASON_CONN_RESULT_FAIL = 9L
+
         private const val SEVERE_RTT_THRESHOLD_MS = 5_000L
         private const val SEVERE_RTT_CONSECUTIVE_LIMIT = 3
         private const val CONGESTION_FLUSH_RTT_MS = 2_500L
@@ -2061,6 +2255,15 @@ class IntercomController(
             2 -> 3_000L
             else -> 5_000L
         }
+
+        /** Compact log cadence: attempts 1, 2, 3, 5, then every 6th attempt (~every 30s). */
+        fun shouldLogReconnectAttempt(attemptNo: Long): Boolean =
+            attemptNo <= 3L || attemptNo == 5L || (attemptNo > 5L && attemptNo % 6L == 0L)
+    }
+
+    private enum class WatchdogPhase {
+        CONNECT_NEGOTIATION,
+        AUTH_HANDSHAKE,
     }
 
     private data class LockoutRecord(val streak: Int, val lockedUntilMs: Long)
@@ -2080,6 +2283,7 @@ class IntercomController(
         var authBind: ByteArray = ByteArray(0),
         var remoteNonce: ByteArray? = null,
         var remoteName: String? = null,
+        val startedMonoMs: Long = 0L,
     )
 
     private class JoinerPairAttempt(

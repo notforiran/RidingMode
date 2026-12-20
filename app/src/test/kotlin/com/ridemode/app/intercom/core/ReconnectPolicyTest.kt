@@ -36,6 +36,257 @@ class ReconnectPolicyTest {
     }
 
     @Test
+    fun reconnectAttemptLoggingIsCompactWithoutSpam() {
+        assertTrue(IntercomController.shouldLogReconnectAttempt(1))
+        assertTrue(IntercomController.shouldLogReconnectAttempt(2))
+        assertTrue(IntercomController.shouldLogReconnectAttempt(3))
+        assertFalse(IntercomController.shouldLogReconnectAttempt(4))
+        assertTrue(IntercomController.shouldLogReconnectAttempt(5))
+        assertFalse(IntercomController.shouldLogReconnectAttempt(6))
+        assertFalse(IntercomController.shouldLogReconnectAttempt(11))
+        assertTrue(IntercomController.shouldLogReconnectAttempt(12))
+        assertTrue(IntercomController.shouldLogReconnectAttempt(18))
+    }
+
+    @Test
+    fun compactTelemetryThrottlesNormalPingsAndDuplicateBandwidthEvents() {
+        val idInit = "00000000000000000000000000000001"
+        val idResp = "00000000000000000000000000000002"
+        val repoInit = FakePairRepo(idInit, "Alice")
+        val repoResp = FakePairRepo(idResp, "Bob")
+        val pairKey = PairingCrypto.randomBytes(32)
+        repoInit.saveRider(idResp, "Bob", pairKey, 1_000L)
+        repoResp.saveRider(idInit, "Alice", pairKey, 1_000L)
+
+        var monoMs = 100_000L
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val diag = DiagBuffer(100)
+        val initTransport = FakeTransport()
+        val respTransport = FakeTransport()
+        val initCtrl = IntercomController(
+            log = IntercomLog(diag),
+            scope = scope,
+            preconditionsProvider = { grantedPreconditions() },
+            startForegroundService = {},
+            pairStore = repoInit,
+            transport = initTransport,
+            nowMonoMs = { monoMs },
+        )
+        val respCtrl = IntercomController(
+            log = IntercomLog(DiagBuffer()),
+            scope = scope,
+            preconditionsProvider = { grantedPreconditions() },
+            startForegroundService = {},
+            pairStore = repoResp,
+            transport = respTransport,
+            nowMonoMs = { monoMs },
+        )
+        initTransport.onSendBytes = { _, bytes -> respCtrl.onBytesReceived("ep-a", bytes) }
+        respTransport.onSendBytes = { _, bytes -> initCtrl.onBytesReceived("ep-b", bytes) }
+
+        try {
+            initCtrl.startSession()
+            respCtrl.startSession()
+            initCtrl.onServiceForegroundReady()
+            respCtrl.onServiceForegroundReady()
+            val respAdv = respTransport.lastAdvInfo!!
+            initCtrl.onEndpointFound("ep-b", respAdv)
+            val authBind = byteArrayOf(1, 2, 3, 4)
+            initCtrl.onConnectionInitiated("ep-b", authBind, false, respAdv)
+            respCtrl.onConnectionInitiated("ep-a", authBind, true, initTransport.lastRequestInfo!!)
+            respCtrl.onConnectionResult("ep-a", true)
+            initCtrl.onConnectionResult("ep-b", true)
+
+            val deadline = System.currentTimeMillis() + 2_500L
+            while (System.currentTimeMillis() < deadline && initCtrl.state.value.mode != IntercomMode.CONNECTED) {
+                Thread.sleep(30L)
+            }
+            assertEquals(IntercomMode.CONNECTED, initCtrl.state.value.mode)
+
+            // 5 normal pings (~40ms) inside 10s must collapse to 1 sampled log line.
+            repeat(5) { idx ->
+                monoMs = 100_000L + idx * 2_000L
+                initCtrl.onBytesReceived("ep-b", ControlProtocol.encode(ControlMessage.Pong(idx, monoMs - 40L)))
+            }
+            assertEquals(1, diag.snapshot().count { it.code == DiagCode.INTERCOM_PING_RTT })
+
+            // An abnormal ping (>= 250ms) logs immediately even inside the 60s window.
+            monoMs += 2_000L
+            initCtrl.onBytesReceived("ep-b", ControlProtocol.encode(ControlMessage.Pong(99, monoMs - 400L)))
+            assertEquals(2, diag.snapshot().count { it.code == DiagCode.INTERCOM_PING_RTT })
+
+            // Duplicate BW quality changes must not spam diagnostics.
+            initCtrl.onBandwidthChanged("ep-b", LinkQuality.HIGH)
+            initCtrl.onBandwidthChanged("ep-b", LinkQuality.HIGH)
+            initCtrl.onBandwidthChanged("ep-b", LinkQuality.LOW)
+            assertEquals(2, diag.snapshot().count { it.code == DiagCode.INTERCOM_BW_CHANGED })
+        } finally {
+            initCtrl.endSession()
+            respCtrl.endSession()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun authHandshakeTimeoutLogsReasonAndKeepsReconnectingEndlessly() {
+        val idInit = "00000000000000000000000000000001"
+        val idResp = "00000000000000000000000000000002"
+        val repoInit = FakePairRepo(idInit, "Alice")
+        val pairKey = PairingCrypto.randomBytes(32)
+        repoInit.saveRider(idResp, "Bob", pairKey, 1_000L)
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val diag = DiagBuffer(100)
+        val fakeTransport = FakeTransport()
+        val ctrl = IntercomController(
+            log = IntercomLog(diag),
+            scope = scope,
+            preconditionsProvider = { grantedPreconditions() },
+            startForegroundService = {},
+            pairStore = repoInit,
+            transport = fakeTransport,
+            connectNegotiationTimeoutMs = 400L,
+            authHandshakeTimeoutMs = 150L,
+        )
+        try {
+            ctrl.startSession()
+            ctrl.onServiceForegroundReady()
+            val peerAdv = PairingCrypto.encodeReconnectEndpointInfo(pairKey)
+            ctrl.onEndpointFound("ep-b", peerAdv)
+            ctrl.onConnectionInitiated("ep-b", byteArrayOf(9, 8, 7), false, peerAdv)
+            // Transport connects, but peer never sends HelloChallenge -> auth watchdog fires.
+            ctrl.onConnectionResult("ep-b", true)
+
+            val deadline = System.currentTimeMillis() + 2_000L
+            while (System.currentTimeMillis() < deadline &&
+                diag.snapshot().none { it.code == DiagCode.INTERCOM_AUTH_TIMEOUT }
+            ) {
+                Thread.sleep(25L)
+            }
+            assertTrue(diag.snapshot().any { it.code == DiagCode.INTERCOM_AUTH_TIMEOUT && it.outcome == Outcome.REJECTED })
+            assertEquals("Must stay in SEARCHING forever until manual disconnect", IntercomMode.SEARCHING, ctrl.state.value.mode)
+        } finally {
+            ctrl.endSession()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun responderFallbackDialAfterWaitAndDropReasonLogging() {
+        val idInit = "00000000000000000000000000000001"
+        val idResp = "ffffffffffffffffffffffffffffffff"
+        val repoInit = FakePairRepo(idInit, "Alice")
+        val repoResp = FakePairRepo(idResp, "Bob")
+        val pairKey = PairingCrypto.randomBytes(32)
+        repoInit.saveRider(idResp, "Bob", pairKey, 1_000L)
+        repoResp.saveRider(idInit, "Alice", pairKey, 1_000L)
+
+        var monoMs = 10_000L
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val respDiag = DiagBuffer(100)
+        val initTransport = FakeTransport()
+        val respTransport = FakeTransport()
+        val initCtrl = IntercomController(
+            log = IntercomLog(DiagBuffer()),
+            scope = scope,
+            preconditionsProvider = { grantedPreconditions() },
+            startForegroundService = {},
+            pairStore = repoInit,
+            transport = initTransport,
+            nowMonoMs = { monoMs },
+        )
+        val respCtrl = IntercomController(
+            log = IntercomLog(respDiag),
+            scope = scope,
+            preconditionsProvider = { grantedPreconditions() },
+            startForegroundService = {},
+            pairStore = repoResp,
+            transport = respTransport,
+            nowMonoMs = { monoMs },
+        )
+        initTransport.onSendBytes = { _, bytes -> respCtrl.onBytesReceived("ep-a", bytes) }
+        respTransport.onSendBytes = { _, bytes -> initCtrl.onBytesReceived("ep-b", bytes) }
+
+        try {
+            initCtrl.startSession()
+            respCtrl.startSession()
+            initCtrl.onServiceForegroundReady()
+            respCtrl.onServiceForegroundReady()
+            val respAdv = respTransport.lastAdvInfo!!
+            initCtrl.onEndpointFound("ep-b", respAdv)
+            val authBind = byteArrayOf(7, 8, 9, 10)
+            initCtrl.onConnectionInitiated("ep-b", authBind, false, respAdv)
+            respCtrl.onConnectionInitiated("ep-a", authBind, true, initTransport.lastRequestInfo!!)
+            respCtrl.onConnectionResult("ep-a", true)
+            initCtrl.onConnectionResult("ep-b", true)
+
+            val deadline = System.currentTimeMillis() + 2_500L
+            while (System.currentTimeMillis() < deadline && respCtrl.state.value.mode != IntercomMode.CONNECTED) {
+                Thread.sleep(30L)
+            }
+            assertEquals(IntercomMode.CONNECTED, respCtrl.state.value.mode)
+
+            // Drop link -> must record explicit DROP_REASON_DISCONNECTED (3).
+            respCtrl.onDisconnected("ep-a")
+            assertEquals(IntercomMode.SEARCHING, respCtrl.state.value.mode)
+            assertTrue(
+                respDiag.snapshot().any {
+                    it.code == DiagCode.INTERCOM_DROP_REASON && it.latencyMs == IntercomController.DROP_REASON_DISCONNECTED
+                },
+            )
+
+            // Before 20s wait, responder skips dialing. After 20s, responder dials as symmetric fallback!
+            val initToken = PairingCrypto.encodeReconnectEndpointInfo(pairKey)
+            monoMs += 5_000L
+            respCtrl.onEndpointFound("ep-a-2", initToken)
+            assertFalse(respTransport.requestedEndpoints.contains("ep-a-2"))
+
+            monoMs += IntercomController.RESPONDER_FALLBACK_DIAL_MS
+            respCtrl.onEndpointFound("ep-a-3", initToken)
+            assertTrue(respTransport.requestedEndpoints.contains("ep-a-3"))
+        } finally {
+            initCtrl.endSession()
+            respCtrl.endSession()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun slowNegotiationExceeding5sIsNotPrematurelyKilled() {
+        val idInit = "00000000000000000000000000000001"
+        val idResp = "00000000000000000000000000000002"
+        val repoInit = FakePairRepo(idInit, "Alice")
+        val pairKey = PairingCrypto.randomBytes(32)
+        repoInit.saveRider(idResp, "Bob", pairKey, 1_000L)
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val diag = DiagBuffer(100)
+        val fakeTransport = FakeTransport()
+        val ctrl = IntercomController(
+            log = IntercomLog(diag),
+            scope = scope,
+            preconditionsProvider = { grantedPreconditions() },
+            startForegroundService = {},
+            pairStore = repoInit,
+            transport = fakeTransport,
+        )
+        try {
+            assertTrue("Negotiation watchdog must allow >= 15s for BT->Wi-Fi recovery",
+                IntercomController.CONNECT_NEGOTIATION_TIMEOUT_MS >= 15_000L)
+            assertTrue("Auth watchdog must allow >= 6s once transport is up",
+                IntercomController.AUTH_HANDSHAKE_TIMEOUT_MS >= 6_000L)
+
+            ctrl.startSession()
+            ctrl.onServiceForegroundReady()
+            ctrl.onDiscoveryResult(false, 8007)
+            assertTrue(diag.snapshot().any { it.code == DiagCode.INTERCOM_DISC_FAIL && it.latencyMs == 8007L })
+        } finally {
+            ctrl.endSession()
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun unknownReconnectTokenIsRejectedBeforeHandshake() {
         val repoInit = FakePairRepo("00000000000000000000000000000001", "Alice")
         val repoResp = FakePairRepo("ffffffffffffffffffffffffffffffff", "Bob")

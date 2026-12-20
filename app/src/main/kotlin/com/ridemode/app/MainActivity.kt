@@ -98,6 +98,7 @@ class MainActivity : ComponentActivity() {
                             Lifecycle.Event.ON_START -> {
                                 graph.activityVisible.set(true)
                                 graph.intercomController.onActivityVisibilityChanged(true)
+                                graph.groupIntercomController.onActivityVisibilityChanged(true)
                             }
                             Lifecycle.Event.ON_RESUME -> {
                                 perms = PermissionChecker.check(this@MainActivity, graph.listenerComponent)
@@ -106,6 +107,7 @@ class MainActivity : ComponentActivity() {
                             Lifecycle.Event.ON_STOP -> {
                                 graph.activityVisible.set(false)
                                 graph.intercomController.onActivityVisibilityChanged(false)
+                                graph.groupIntercomController.onActivityVisibilityChanged(false)
                             }
                             else -> Unit
                         }
@@ -132,6 +134,9 @@ class MainActivity : ComponentActivity() {
                                 } else {
                                     if (graph.intercomController.state.value.isSessionActive) {
                                         graph.intercomController.endSessionWithoutAssistantRestore()
+                                    }
+                                    if (graph.groupIntercomController.state.value.isSessionActive) {
+                                        graph.groupIntercomController.leaveOrEndGroup(restoreAssistant = false)
                                     }
                                     graph.controller.dispatch(
                                         RideEvent.UiStart(
@@ -240,6 +245,7 @@ class MainActivity : ComponentActivity() {
                         val intercomVm = remember { IntercomViewModel(graph.intercomController) }
                         IntercomScreen(
                             viewModel = intercomVm,
+                            groupController = graph.groupIntercomController,
                             preconditions = intercomPerms,
                             onBack = { screen = Screen.MAIN },
                             onRequestPermissions = {

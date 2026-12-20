@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * CaptureEngine stop/restart cycles, coalesces queued frames on read to cut Nearby framing
  * overhead, and drops oldest frames on congestion so voice stays real-time.
  */
-internal class FrameQueueInputStream(
+class FrameQueueInputStream(
     capacityFrames: Int = 30,
 ) : InputStream() {
     private val queue = ArrayBlockingQueue<ByteArray>(capacityFrames)
@@ -115,14 +115,14 @@ class StreamAudioPipeline(
         maxDepth = 10,
         onOverflowDrop = {
             val now = SystemClock.elapsedRealtime()
-            if (now - lastDropLogMs >= 5_000L) {
+            if (now - lastDropLogMs >= 15_000L) {
                 lastDropLogMs = now
                 log.event(DiagCode.INTERCOM_JITTER_DROP, Outcome.REJECTED)
             }
         },
         onUnderrun = {
             val now = SystemClock.elapsedRealtime()
-            if (now - lastUnderrunLogMs >= 5_000L) {
+            if (now - lastUnderrunLogMs >= 15_000L) {
                 lastUnderrunLogMs = now
                 log.event(DiagCode.INTERCOM_JITTER_UNDERRUN, Outcome.REJECTED)
             }
